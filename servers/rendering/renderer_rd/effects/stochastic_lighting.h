@@ -32,11 +32,15 @@
 
 #include "servers/rendering/renderer_rd/pipeline_deferred_rd.h"
 #include "servers/rendering/renderer_rd/shaders/effects/stochastic_lighting.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/effects/stochastic_lighting_denoise.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 
 #define RB_SCOPE_STOCHASTIC_LIGHTING SNAME("rb_stochastic_lighting")
 
 #define RB_STOCHASTIC_LIGHTING SNAME("lighting")
+#define RB_STOCHASTIC_LIGHTING_RATIO SNAME("ratio")
+#define RB_STOCHASTIC_LIGHTING_HISTORY_0 SNAME("history_0")
+#define RB_STOCHASTIC_LIGHTING_HISTORY_1 SNAME("history_1")
 
 namespace RendererRD {
 
@@ -51,9 +55,29 @@ public:
 		LAYER_MAX,
 	};
 
+	enum DenoiserQuality {
+		DENOISER_QUALITY_DISABLED,
+		DENOISER_QUALITY_LOW,
+		DENOISER_QUALITY_MEDIUM,
+		DENOISER_QUALITY_HIGH,
+	};
+
+	// State that must be kept for each viewport.
+	struct RenderBuffers {
+		uint32_t history_index = 0;
+		bool history_orthogonal = false;
+		bool history_valid = false; // Must be set to `false` if a frame is rendered without stochastic lighting.
+	};
+
 	struct Settings {
 		Projection projection; // Must be the one used to render the depth buffer, including depth correction and jitter.
+		bool orthogonal = false;
 		float z_far = 0.0;
+
+		// Only used by the denoiser.
+		Projection previous_projection;
+		Transform3D view_to_previous_view;
+		DenoiserQuality denoiser_quality = DENOISER_QUALITY_DISABLED;
 
 		RID normal_roughness;
 		RID omni_light_buffer;
@@ -74,7 +98,7 @@ public:
 	StochasticLighting();
 	~StochasticLighting();
 
-	void process(Ref<RenderSceneBuffersRD> p_render_buffers, const Settings &p_settings);
+	void process(Ref<RenderSceneBuffersRD> p_render_buffers, RenderBuffers &r_state, const Settings &p_settings);
 
 private:
 	enum Flags {
@@ -101,9 +125,64 @@ private:
 	};
 	static_assert(sizeof(PushConstant) <= 128, "Push constant can't be larger than 128 bytes.");
 
+	enum SampleMode {
+		SAMPLE_MODE_DEFAULT,
+		SAMPLE_MODE_DENOISER,
+		SAMPLE_MODE_MAX,
+	};
+
+	enum DenoiseMode {
+		DENOISE_MODE_TEMPORAL,
+		DENOISE_MODE_SPATIAL,
+		DENOISE_MODE_MAX,
+	};
+
+	enum HistoryLayer {
+		HISTORY_LAYER_DIFFUSE,
+		HISTORY_LAYER_SPECULAR,
+		HISTORY_LAYER_SURFACE,
+		HISTORY_LAYER_MAX,
+	};
+
+	enum DenoiseFlags {
+		DENOISE_FLAG_ORTHOGONAL = 1 << 0,
+		DENOISE_FLAG_HISTORY_VALID = 1 << 1,
+	};
+
+	enum SpatialFlags {
+		SPATIAL_FLAG_FIRST = 1 << 0,
+		SPATIAL_FLAG_LAST = 1 << 1,
+	};
+
+	// Must match the shader.
+	struct DenoiseUBO {
+		float view_to_previous_view[16];
+		float previous_projection[16];
+		float view_position_params[4];
+		float previous_view_position_params[4];
+		float depth_params[4];
+		int32_t screen_size[2];
+		uint32_t flags;
+		uint32_t pad;
+	};
+
+	// Must match the shader.
+	struct SpatialPushConstant {
+		int32_t step_size;
+		uint32_t flags;
+		uint32_t pad[2];
+	};
+
 	StochasticLightingShaderRD shader;
 	RID shader_version;
-	PipelineDeferredRD pipeline;
+	PipelineDeferredRD pipelines[SAMPLE_MODE_MAX];
+
+	StochasticLightingDenoiseShaderRD denoise_shader;
+	RID denoise_shader_version;
+	PipelineDeferredRD denoise_pipelines[DENOISE_MODE_MAX];
+	RID denoise_uniform_buffer;
+
+	void _denoise(Ref<RenderSceneBuffersRD> p_render_buffers, RenderBuffers &r_state, const Settings &p_settings);
 };
 
 } // namespace RendererRD

@@ -13,6 +13,12 @@
 // The material color is not known at this point, so lighting is stored without it and the scene shader applies it:
 // - Diffuse:  RGB is Lambert diffuse light, A is the ratio between Burley and Lambert.
 // - Specular: RGB is specular light without the Fresnel term, A is the interpolation factor between F0 and F90.
+//
+// When using the denoiser (`USE_DENOISER`), the light arriving from all lights is summed as well, which has no noise.
+// It is stored as described above, and only the ratio between the stochastic estimate and this sum has to be denoised
+// (see `stochastic_lighting_denoise.glsl`). As a result, the denoiser can't blur or delay any lighting detail other
+// than what is only known by the stochastic estimate. For details on this technique, see
+// "Combining Analytic Direct Illumination and Stochastic Shadows" by Heitz et al.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -21,6 +27,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 #define M_PI 3.14159265359
 #define MAX_SAMPLES 8
 #define HALF_MAX 65504.0
+#define FLT_MIN 1e-12
 #define ROUGHNESS_MIN 0.045 // Same as in `half_inc.glsl` when using full precision, which the Forward+ scene shader does.
 
 // The random numbers are remapped each time a light is considered, which uses up their precision.
@@ -52,6 +59,11 @@ cluster_buffer;
 layout(rgba16f, set = 0, binding = 5) uniform restrict writeonly image2D diffuse_output;
 layout(rgba16f, set = 0, binding = 6) uniform restrict writeonly image2D specular_output;
 
+#ifdef USE_DENOISER
+layout(rgba16f, set = 0, binding = 7) uniform restrict writeonly image2D diffuse_ratio_output;
+layout(rgba16f, set = 0, binding = 8) uniform restrict writeonly image2D specular_ratio_output;
+#endif
+
 layout(push_constant, std430) uniform Params {
 	mat4 inv_projection;
 
@@ -76,6 +88,7 @@ struct Surface {
 	vec3 normal;
 	vec3 view;
 	float roughness;
+	float diffuse_roughness; // Diffuse doesn't need a minimum value.
 	float NdotV;
 };
 
@@ -85,6 +98,18 @@ struct LightSample {
 	float size; // Offset added to the cosines to approximate the size of the light.
 	float specular_amount;
 };
+
+// Sum of the light from multiple lights, multiplied by the BRDF.
+struct Lighting {
+	vec3 diffuse;
+	float diffuse_burley_luminance;
+	vec3 specular;
+	float specular_fresnel_luminance;
+};
+
+#ifdef USE_DENOISER
+Lighting total_lighting = Lighting(vec3(0.0), 0.0, vec3(0.0), 0.0);
+#endif
 
 uint light_count = 0;
 uint random_state;
@@ -158,6 +183,38 @@ LightSample light_sample_get(LightData light, bool is_spot, vec3 position) {
 	return light_sample;
 }
 
+// Adds a light, whose radiance is multiplied by the given weight. Must match `light_compute()` in `scene_forward_lights_inc.glsl`.
+void lighting_add(inout Lighting lighting, LightSample light_sample, Surface surface, float weight) {
+	vec3 radiance = light_sample.radiance * weight;
+	float radiance_luminance = luminance(radiance);
+	float alpha = surface.roughness * surface.roughness;
+
+	vec3 H = normalize(surface.view + light_sample.direction);
+	float NdotL = clamp(light_sample.size + dot(surface.normal, light_sample.direction), 0.0, 1.0);
+	float NdotH = clamp(light_sample.size + dot(surface.normal, H), 0.0, 1.0);
+	float LdotH = clamp(light_sample.size + dot(light_sample.direction, H), 0.0, 1.0);
+
+	float lambert = NdotL * (1.0 / M_PI);
+	float FD90_minus_1 = 2.0 * LdotH * LdotH * surface.diffuse_roughness - 0.5;
+	float burley = lambert * (1.0 + FD90_minus_1 * schlick_fresnel(surface.NdotV)) * (1.0 + FD90_minus_1 * schlick_fresnel(NdotL));
+	lighting.diffuse += radiance * lambert;
+	lighting.diffuse_burley_luminance += radiance_luminance * burley;
+
+	float specular_brdf = NdotL * D_GGX(NdotH, alpha) * V_GGX(NdotL, surface.NdotV, alpha) * light_sample.specular_amount;
+	lighting.specular += radiance * specular_brdf;
+	lighting.specular_fresnel_luminance += radiance_luminance * specular_brdf * schlick_fresnel(LdotH);
+}
+
+void lighting_store(Lighting lighting, ivec2 pixel) {
+	float diffuse_luminance = luminance(lighting.diffuse);
+	float specular_luminance = luminance(lighting.specular);
+	float burley_ratio = diffuse_luminance > 0.0 ? lighting.diffuse_burley_luminance / diffuse_luminance : 1.0;
+	float fresnel_factor = specular_luminance > 0.0 ? lighting.specular_fresnel_luminance / specular_luminance : 0.0;
+
+	imageStore(diffuse_output, pixel, vec4(min(lighting.diffuse, vec3(HALF_MAX)), burley_ratio));
+	imageStore(specular_output, pixel, vec4(min(lighting.specular, vec3(HALF_MAX)), fresnel_factor));
+}
+
 // Approximates the contribution of a light. This only affects noise, as long as it's not zero for any light that contributes.
 float light_sample_get_weight(LightSample light_sample, Surface surface) {
 	float NdotL = clamp(light_sample.size + dot(surface.normal, light_sample.direction), 0.0, 1.0);
@@ -180,6 +237,10 @@ void consider_light(uint light_id, LightSample light_sample, Surface surface) {
 	if (weight <= 0.0) {
 		return;
 	}
+
+#ifdef USE_DENOISER
+	lighting_add(total_lighting, light_sample, surface, 1.0);
+#endif
 
 	weight_sum += weight;
 	light_count++;
@@ -263,6 +324,10 @@ void main() {
 	if (depth == 0.0) { // Reverse-Z, there is no geometry here.
 		imageStore(diffuse_output, pixel, vec4(0.0));
 		imageStore(specular_output, pixel, vec4(0.0));
+#ifdef USE_DENOISER
+		imageStore(diffuse_ratio_output, pixel, vec4(0.0));
+		imageStore(specular_ratio_output, pixel, vec4(0.0));
+#endif
 		return;
 	}
 
@@ -277,7 +342,7 @@ void main() {
 	surface.roughness = (normal_roughness.w > 0.5 ? 1.0 - normal_roughness.w : normal_roughness.w) / (127.0 / 255.0);
 	surface.NdotV = max(dot(surface.normal, surface.view), 1e-4);
 
-	const float diffuse_roughness = surface.roughness;
+	surface.diffuse_roughness = surface.roughness;
 	surface.roughness = clamp(surface.roughness, ROUGHNESS_MIN, 1.0);
 
 	// Offset a low-discrepancy sequence by interleaved gradient noise,
@@ -299,19 +364,12 @@ void main() {
 	consider_cluster_lights(cluster_offset, cluster_z, params.first_omni_light, false, surface);
 	consider_cluster_lights(cluster_offset + params.cluster_type_size, cluster_z, params.first_spot_light, true, surface);
 
-	vec3 diffuse = vec3(0.0);
-	float diffuse_lambert_luminance = 0.0;
-	float diffuse_burley_luminance = 0.0;
-	vec3 specular = vec3(0.0);
-	float specular_luminance = 0.0;
-	float specular_fresnel_luminance = 0.0;
+	Lighting lighting = Lighting(vec3(0.0), 0.0, vec3(0.0), 0.0);
 
 	bool debug_samples = bool(params.frame_and_flags & FLAG_DEBUG_SAMPLES);
 	vec3 debug_color = vec3(0.0);
 
 	if (weight_sum > 0.0) {
-		float alpha = surface.roughness * surface.roughness;
-
 		for (uint i = 0; i < params.sample_count; i++) {
 			uint light_index = selected_light[i] & ~SPOT_LIGHT_BIT;
 			bool is_spot = bool(selected_light[i] & SPOT_LIGHT_BIT);
@@ -324,30 +382,7 @@ void main() {
 			}
 
 			// Divide by the probability of having selected this light.
-			vec3 radiance = light_sample.radiance * (weight_sum / (selected_weight[i] * float(params.sample_count)));
-			float size = light_sample.size;
-
-			vec3 H = normalize(surface.view + light_sample.direction);
-			float NdotL = clamp(size + dot(surface.normal, light_sample.direction), 0.0, 1.0);
-			float NdotH = clamp(size + dot(surface.normal, H), 0.0, 1.0);
-			float LdotH = clamp(size + dot(light_sample.direction, H), 0.0, 1.0);
-			float LdotH5 = schlick_fresnel(LdotH);
-
-			// Diffuse.
-			float lambert = NdotL * (1.0 / M_PI);
-			float FD90_minus_1 = 2.0 * LdotH * LdotH * diffuse_roughness - 0.5;
-			float burley = lambert * (1.0 + FD90_minus_1 * schlick_fresnel(surface.NdotV)) * (1.0 + FD90_minus_1 * schlick_fresnel(NdotL));
-
-			float radiance_luminance = luminance(radiance);
-			diffuse += radiance * lambert;
-			diffuse_lambert_luminance += radiance_luminance * lambert;
-			diffuse_burley_luminance += radiance_luminance * burley;
-
-			// Specular.
-			float specular_brdf = NdotL * D_GGX(NdotH, alpha) * V_GGX(NdotL, surface.NdotV, alpha) * light_sample.specular_amount;
-			specular += radiance * specular_brdf;
-			specular_luminance += radiance_luminance * specular_brdf;
-			specular_fresnel_luminance += radiance_luminance * specular_brdf * LdotH5;
+			lighting_add(lighting, light_sample, surface, weight_sum / (selected_weight[i] * float(params.sample_count)));
 
 			if (debug_samples) {
 				uint color_hash = hash_pcg(selected_light[i] + 1u);
@@ -362,9 +397,15 @@ void main() {
 		return;
 	}
 
-	float burley_ratio = diffuse_lambert_luminance > 0.0 ? diffuse_burley_luminance / diffuse_lambert_luminance : 1.0;
-	float fresnel_factor = specular_luminance > 0.0 ? specular_fresnel_luminance / specular_luminance : 0.0;
+#ifdef USE_DENOISER
+	lighting_store(total_lighting, pixel);
 
-	imageStore(diffuse_output, pixel, vec4(min(diffuse, vec3(HALF_MAX)), burley_ratio));
-	imageStore(specular_output, pixel, vec4(min(specular, vec3(HALF_MAX)), fresnel_factor));
+	vec3 diffuse_ratio = mix(vec3(1.0), lighting.diffuse / max(total_lighting.diffuse, vec3(FLT_MIN)), greaterThan(total_lighting.diffuse, vec3(FLT_MIN)));
+	vec3 specular_ratio = mix(vec3(1.0), lighting.specular / max(total_lighting.specular, vec3(FLT_MIN)), greaterThan(total_lighting.specular, vec3(FLT_MIN)));
+	// Pixels that are not lit have no meaningful ratio, so the denoiser must ignore them.
+	imageStore(diffuse_ratio_output, pixel, vec4(min(diffuse_ratio, vec3(HALF_MAX)), weight_sum > 0.0 ? 1.0 : 0.0));
+	imageStore(specular_ratio_output, pixel, vec4(min(specular_ratio, vec3(HALF_MAX)), 0.0));
+#else
+	lighting_store(lighting, pixel);
+#endif
 }

@@ -1581,13 +1581,27 @@ void RenderForwardClustered::_process_stochastic_lighting(const RenderDataRD *p_
 	ERR_FAIL_NULL(stochastic_lighting);
 	ERR_FAIL_NULL(current_cluster_builder);
 
+	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+	ERR_FAIL_COND(rb.is_null());
+	Ref<RenderBufferDataForwardClustered> rb_data = rb->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
+	ERR_FAIL_COND(rb_data.is_null());
+
 	RENDER_TIMESTAMP("Process Stochastic Lighting");
 
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 
 	RendererRD::StochasticLighting::Settings settings;
 	settings.projection = p_render_data->scene_data->get_cam_projection();
+	settings.orthogonal = p_render_data->scene_data->cam_orthogonal;
 	settings.z_far = p_render_data->scene_data->z_far;
+	{
+		Projection previous_correction;
+		previous_correction.set_depth_correction(p_render_data->scene_data->flip_y);
+		previous_correction.add_jitter_offset(p_render_data->scene_data->prev_taa_jitter);
+		settings.previous_projection = previous_correction * p_render_data->scene_data->prev_cam_projection;
+		settings.view_to_previous_view = p_render_data->scene_data->prev_cam_transform.affine_inverse() * p_render_data->scene_data->cam_transform;
+	}
+	settings.denoiser_quality = RendererRD::StochasticLighting::DenoiserQuality(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/stochastic_lighting/denoiser_quality"));
 	settings.normal_roughness = p_normal_roughness;
 	settings.omni_light_buffer = light_storage->get_omni_light_buffer();
 	settings.spot_light_buffer = light_storage->get_spot_light_buffer();
@@ -1600,7 +1614,7 @@ void RenderForwardClustered::_process_stochastic_lighting(const RenderDataRD *p_
 	settings.frame = RSG::rasterizer->get_frame_number();
 	settings.debug_samples = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_STOCHASTIC_LIGHTING_SAMPLES;
 
-	stochastic_lighting->process(p_render_data->render_buffers, settings);
+	stochastic_lighting->process(rb, rb_data->stochastic_lighting_data, settings);
 }
 
 void RenderForwardClustered::_copy_framebuffer_to_ss_effects(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_ssil, bool p_use_ssr) {
@@ -1786,6 +1800,8 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 
 	if (p_use_stochastic_lighting && light_storage->get_stochastic_light_count() > 0) {
 		_process_stochastic_lighting(p_render_data, p_normal_roughness_slices[0]);
+	} else if (rb_data.is_valid()) {
+		rb_data->stochastic_lighting_data.history_valid = false;
 	}
 
 	if (rb_data.is_valid()) {

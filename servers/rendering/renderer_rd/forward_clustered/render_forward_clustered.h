@@ -117,6 +117,8 @@ public:
 			RendererRD::SSEffects::SSCSRenderBuffers sscs;
 		} ss_effects_data;
 
+		RendererRD::StochasticLighting::RenderBuffers stochastic_lighting_data;
+
 		enum DepthFrameBufferType {
 			DEPTH_FB,
 			DEPTH_FB_ROUGHNESS,
