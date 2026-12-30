@@ -732,6 +732,9 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 		scene_state.ubo.cluster_width = cluster_screen_width;
 	}
 
+	// Each count is limited by the maximum number of clustered elements, so it fits in 16 bits.
+	scene_state.ubo.first_stochastic_lights = light_storage->get_first_stochastic_omni_light() | (light_storage->get_first_stochastic_spot_light() << 16);
+
 	scene_state.ubo.gi_upscale_for_msaa = false;
 	scene_state.ubo.volumetric_fog_enabled = false;
 
@@ -1574,6 +1577,32 @@ void RenderForwardClustered::_process_sscs(Ref<RenderSceneBuffersRD> p_render_bu
 	}
 }
 
+void RenderForwardClustered::_process_stochastic_lighting(const RenderDataRD *p_render_data, RID p_normal_roughness) {
+	ERR_FAIL_NULL(stochastic_lighting);
+	ERR_FAIL_NULL(current_cluster_builder);
+
+	RENDER_TIMESTAMP("Process Stochastic Lighting");
+
+	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+
+	RendererRD::StochasticLighting::Settings settings;
+	settings.projection = p_render_data->scene_data->get_cam_projection();
+	settings.z_far = p_render_data->scene_data->z_far;
+	settings.normal_roughness = p_normal_roughness;
+	settings.omni_light_buffer = light_storage->get_omni_light_buffer();
+	settings.spot_light_buffer = light_storage->get_spot_light_buffer();
+	settings.first_omni_light = light_storage->get_first_stochastic_omni_light();
+	settings.first_spot_light = light_storage->get_first_stochastic_spot_light();
+	settings.cluster_buffer = current_cluster_builder->get_cluster_buffer();
+	settings.cluster_size = current_cluster_builder->get_cluster_size();
+	settings.max_cluster_elements = current_cluster_builder->get_max_cluster_elements();
+	settings.sample_count = GLOBAL_GET_CACHED(uint32_t, "rendering/lights_and_shadows/stochastic_lighting/samples_per_pixel");
+	settings.frame = RSG::rasterizer->get_frame_number();
+	settings.debug_samples = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_STOCHASTIC_LIGHTING_SAMPLES;
+
+	stochastic_lighting->process(p_render_data->render_buffers, settings);
+}
+
 void RenderForwardClustered::_copy_framebuffer_to_ss_effects(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_ssil, bool p_use_ssr) {
 	ERR_FAIL_NULL(ss_effects);
 	ERR_FAIL_COND(p_render_buffers.is_null());
@@ -1581,7 +1610,7 @@ void RenderForwardClustered::_copy_framebuffer_to_ss_effects(Ref<RenderSceneBuff
 	ss_effects->copy_internal_texture_to_last_frame(p_render_buffers, *copy_effects);
 }
 
-void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_sscs, bool p_use_gi, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices) {
+void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_sscs, bool p_use_gi, bool p_use_stochastic_lighting, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices) {
 	// Render shadows while GI is rendering, due to how barriers are handled, this should happen at the same time
 	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
@@ -1746,13 +1775,17 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 
 	uint32_t directional_light_count = 0;
 	uint32_t positional_light_count = 0;
-	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, directional_light_count, positional_light_count, p_render_data->directional_light_soft_shadows);
+	light_storage->update_light_buffers(p_render_data, *p_render_data->lights, p_render_data->scene_data->cam_transform, p_render_data->shadow_atlas, using_shadows, directional_light_count, positional_light_count, p_render_data->directional_light_soft_shadows, p_use_stochastic_lighting);
 	texture_storage->update_decal_buffer(*p_render_data->decals, p_render_data->scene_data->cam_transform);
 
 	p_render_data->directional_light_count = directional_light_count;
 
 	if (current_cluster_builder) {
 		current_cluster_builder->bake_cluster();
+	}
+
+	if (p_use_stochastic_lighting && light_storage->get_stochastic_light_count() > 0) {
+		_process_stochastic_lighting(p_render_data, p_normal_roughness_slices[0]);
 	}
 
 	if (rb_data.is_valid()) {
@@ -1917,6 +1950,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	bool using_ssao = !is_reflection_probe && p_render_data->environment.is_valid() && environment_get_ssao_enabled(p_render_data->environment);
 	bool using_ssr = false;
 	bool using_sscs = false;
+	bool using_stochastic_lighting = false;
 	bool using_sdfgi = false;
 	bool using_voxelgi = false;
 	bool reverse_cull = p_render_data->scene_data->cam_transform.basis.determinant() < 0;
@@ -1980,6 +2014,16 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 		}
 
+		if (GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lighting/enabled") && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW) {
+			if (p_render_data->scene_data->view_count > 1) {
+				WARN_PRINT_ONCE("Stochastic lighting is not supported when using multiview rendering. All lights will be shaded individually.");
+			} else if (rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
+				WARN_PRINT_ONCE("Stochastic lighting is not supported in viewports that use MSAA. All lights will be shaded individually.");
+			} else {
+				using_stochastic_lighting = light_storage->has_stochastic_lights(*p_render_data->lights);
+			}
+		}
+
 		if (p_render_data->scene_data->view_count > 1) {
 			color_pass_flags |= COLOR_PASS_FLAG_MULTIVIEW;
 			// Try enabling here in case is_xr_enabled() returns false.
@@ -2000,7 +2044,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	_setup_lightmaps(p_render_data, *p_render_data->lightmaps, p_render_data->scene_data->cam_transform);
 	_setup_voxelgis(*p_render_data->voxel_gi_instances);
+	// Stochastic lighting reads roughness from the depth pre-pass, which must match what is used in the opaque pass.
+	p_render_data->scene_data->force_roughness_limiter = using_stochastic_lighting;
 	uint32_t depth_prepass_uniform_buffer_index = _setup_environment(p_render_data, is_reflection_probe, screen_size, screen_size, p_default_bg_color, false);
+	p_render_data->scene_data->force_roughness_limiter = false;
 
 	// May have changed due to the above (light buffer enlarged, as an example).
 	_update_render_base_uniform_set();
@@ -2020,6 +2067,8 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	if (!is_reflection_probe) {
 		if (using_voxelgi) {
 			depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS_VOXEL_GI;
+		} else if (using_stochastic_lighting) {
+			depth_pass_mode = PASS_MODE_DEPTH_NORMAL_ROUGHNESS;
 		} else if (p_render_data->environment.is_valid()) {
 			if (using_ssr ||
 					using_sdfgi ||
@@ -2204,7 +2253,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	bool debug_voxelgis = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_ALBEDO || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_LIGHTING || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_VOXEL_GI_EMISSION;
 	bool debug_sdfgi_probes = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SDFGI_PROBES;
-	bool force_depth_pre_pass = scene_state.used_opaque_stencil || using_ssao || using_ssr || using_sscs || using_ssil;
+	bool force_depth_pre_pass = scene_state.used_opaque_stencil || using_ssao || using_ssr || using_sscs || using_ssil || using_stochastic_lighting;
 	bool depth_pre_pass = (force_depth_pre_pass || scene_shader.depth_prepass_enabled) && depth_framebuffer.is_valid();
 
 	SceneShaderForwardClustered::ShaderSpecialization base_specialization = scene_shader.default_specialization;
@@ -2281,11 +2330,12 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 		}
 	}
-	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sscs, using_sdfgi || using_voxelgi, normal_roughness_views, voxel_gi_views);
+	_pre_opaque_render(p_render_data, using_ssao, using_ssil, using_ssr, using_sscs, using_sdfgi || using_voxelgi, using_stochastic_lighting, normal_roughness_views, voxel_gi_views);
 
 	if (current_cluster_builder) {
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
 	}
+	base_specialization.use_stochastic_lighting = using_stochastic_lighting && light_storage->get_stochastic_light_count() > 0;
 
 	RENDER_TIMESTAMP("Render Opaque Pass");
 
@@ -2509,6 +2559,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		_process_compositor_effects(RSE::COMPOSITOR_EFFECT_CALLBACK_TYPE_PRE_TRANSPARENT, p_render_data);
 	}
 
+	// Stochastic lighting is only available for surfaces drawn in the depth pre-pass.
+	base_specialization.use_stochastic_lighting = false;
+
 	RENDER_TIMESTAMP("Render 3D Transparent Pass");
 
 	RD::get_singleton()->draw_command_begin_label("Render 3D Transparent Pass");
@@ -2710,6 +2763,12 @@ void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_re
 		RID ambient_texture = rb->get_texture(RB_SCOPE_GI, RB_TEX_AMBIENT);
 		RID reflection_texture = rb->get_texture(RB_SCOPE_GI, RB_TEX_REFLECTION);
 		copy_effects->copy_to_fb_rect(ambient_texture, texture_storage->render_target_get_rd_framebuffer(render_target), Rect2(Vector2(), rtsize), false, false, false, true, reflection_texture, rb->get_view_count() > 1);
+	}
+
+	if ((get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_STOCHASTIC_LIGHTING || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_STOCHASTIC_LIGHTING_SAMPLES) && rb->has_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING)) {
+		Size2i rtsize = texture_storage->render_target_get_size(render_target);
+		RID diffuse = rb->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING, RendererRD::StochasticLighting::LAYER_DIFFUSE, 0);
+		copy_effects->copy_to_fb_rect(diffuse, texture_storage->render_target_get_rd_framebuffer(render_target), Rect2(Vector2(), rtsize), false, false);
 	}
 }
 
@@ -3883,6 +3942,14 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		}
 
 		RID texture = sscs.is_valid() ? sscs : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK);
+		u.append_id(texture);
+		uniforms.push_back(u);
+	}
+	{
+		RD::Uniform u;
+		u.binding = 39;
+		u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
+		RID texture = rb_data.is_valid() && rb->has_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING) ? rb->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING) : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK);
 		u.append_id(texture);
 		uniforms.push_back(u);
 	}
@@ -5398,6 +5465,7 @@ RenderForwardClustered::RenderForwardClustered() {
 	taa = memnew(RendererRD::TAA);
 	fsr2_effect = memnew(RendererRD::FSR2Effect);
 	ss_effects = memnew(RendererRD::SSEffects);
+	stochastic_lighting = memnew(RendererRD::StochasticLighting);
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	motion_vectors_store = memnew(RendererRD::MotionVectorsStore);
 	mfx_temporal_effect = memnew(RendererRD::MFXTemporalEffect);
@@ -5405,6 +5473,11 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
+	if (stochastic_lighting != nullptr) {
+		memdelete(stochastic_lighting);
+		stochastic_lighting = nullptr;
+	}
+
 	if (ss_effects != nullptr) {
 		memdelete(ss_effects);
 		ss_effects = nullptr;

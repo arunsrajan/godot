@@ -66,6 +66,9 @@ public:
 	float z_near = 0.0;
 	float z_far = 0.0;
 
+	// Normally, the roughness limiter is only used when rendering opaque objects to the color buffer.
+	bool force_roughness_limiter = false;
+
 	float lod_distance_multiplier = 0.0;
 	float screen_mesh_lod_threshold = 0.0;
 

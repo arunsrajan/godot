@@ -772,6 +772,14 @@
 			Draws the atlas used by [AreaLight3D] nodes in the upper left quadrant of the [Viewport].
 			[b]Note:[/b] Only supported when using the Forward+ or Mobile rendering method.
 		</constant>
+		<constant name="DEBUG_DRAW_STOCHASTIC_LIGHTING" value="29" enum="DebugDraw">
+			Draws the diffuse lighting computed by stochastic lighting, without material colors. If stochastic lighting is disabled or no visible light uses it, the scene is drawn normally. See [member ProjectSettings.rendering/lights_and_shadows/stochastic_lighting/enabled].
+			[b]Note:[/b] Only supported when using the Forward+ rendering method.
+		</constant>
+		<constant name="DEBUG_DRAW_STOCHASTIC_LIGHTING_SAMPLES" value="30" enum="DebugDraw">
+			Draws a color that identifies the lights sampled by stochastic lighting for each pixel. If multiple samples per pixel are used, their colors are averaged. If stochastic lighting is disabled or no visible light uses it, the scene is drawn normally. See [member ProjectSettings.rendering/lights_and_shadows/stochastic_lighting/enabled].
+			[b]Note:[/b] Only supported when using the Forward+ rendering method.
+		</constant>
 		<constant name="DEFAULT_CANVAS_ITEM_TEXTURE_FILTER_NEAREST" value="0" enum="DefaultCanvasItemTextureFilter">
 			The texture filter reads from the nearest pixel only. This makes the texture look pixelated from up close, and grainy from a distance (due to mipmaps not being sampled).
 		</constant>

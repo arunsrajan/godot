@@ -173,7 +173,12 @@ private:
 		float depth;
 		LightInstance *light_instance;
 		Light *light;
+		bool stochastic = false;
 		bool operator<(const LightInstanceDepthSort &p_sort) const {
+			// Lights that use stochastic lighting must be last, see `update_light_buffers()`.
+			if (stochastic != p_sort.stochastic) {
+				return p_sort.stochastic;
+			}
 			return depth < p_sort.depth;
 		}
 	};
@@ -182,6 +187,8 @@ private:
 	uint32_t omni_light_count = 0;
 	uint32_t spot_light_count = 0;
 	uint32_t area_light_count = 0;
+	uint32_t stochastic_omni_light_count = 0;
+	uint32_t stochastic_spot_light_count = 0;
 	LightData *omni_lights = nullptr;
 	LightData *spot_lights = nullptr;
 	LightData *area_lights = nullptr;
@@ -193,6 +200,7 @@ private:
 	RID area_light_buffer;
 
 	ForwardIDType _light_type_to_forward_id_type(RSE::LightType p_type);
+	static bool _light_can_use_stochastic_lighting(const Light *p_light);
 
 	/* DIRECTIONAL LIGHT DATA */
 
@@ -857,7 +865,14 @@ public:
 		}
 		return false;
 	}
-	void update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows);
+	void update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows, bool p_use_stochastic_lighting = false);
+
+	// Whether any of the lights can be handled by stochastic lighting instead of the light loops in the scene shader.
+	bool has_stochastic_lights(const PagedArray<RID> &p_lights) const;
+	// Lights that use stochastic lighting are stored after all others in the light buffers, starting at these indices.
+	uint32_t get_first_stochastic_omni_light() const { return omni_light_count - stochastic_omni_light_count; }
+	uint32_t get_first_stochastic_spot_light() const { return spot_light_count - stochastic_spot_light_count; }
+	uint32_t get_stochastic_light_count() const { return stochastic_omni_light_count + stochastic_spot_light_count; }
 
 	/* REFLECTION PROBE */
 

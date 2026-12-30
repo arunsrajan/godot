@@ -4639,6 +4639,8 @@ void Node3DEditorViewport::_menu_option(int p_option) {
 		case VIEW_DISPLAY_DEBUG_PSSM_SPLITS:
 		case VIEW_DISPLAY_DEBUG_DECAL_ATLAS:
 		case VIEW_DISPLAY_DEBUG_AREA_LIGHT_ATLAS:
+		case VIEW_DISPLAY_DEBUG_STOCHASTIC_LIGHTING:
+		case VIEW_DISPLAY_DEBUG_STOCHASTIC_LIGHTING_SAMPLES:
 		case VIEW_DISPLAY_DEBUG_SDFGI:
 		case VIEW_DISPLAY_DEBUG_SDFGI_PROBES:
 		case VIEW_DISPLAY_DEBUG_GI_BUFFER:
@@ -4671,6 +4673,8 @@ void Node3DEditorViewport::_menu_option(int p_option) {
 				VIEW_DISPLAY_DEBUG_PSSM_SPLITS,
 				VIEW_DISPLAY_DEBUG_DECAL_ATLAS,
 				VIEW_DISPLAY_DEBUG_AREA_LIGHT_ATLAS,
+				VIEW_DISPLAY_DEBUG_STOCHASTIC_LIGHTING,
+				VIEW_DISPLAY_DEBUG_STOCHASTIC_LIGHTING_SAMPLES,
 				VIEW_DISPLAY_DEBUG_SDFGI,
 				VIEW_DISPLAY_DEBUG_SDFGI_PROBES,
 				VIEW_DISPLAY_DEBUG_CLUSTER_OMNI_LIGHTS,
@@ -4703,6 +4707,8 @@ void Node3DEditorViewport::_menu_option(int p_option) {
 				Viewport::DEBUG_DRAW_PSSM_SPLITS,
 				Viewport::DEBUG_DRAW_DECAL_ATLAS,
 				Viewport::DEBUG_DRAW_AREA_LIGHT_ATLAS,
+				Viewport::DEBUG_DRAW_STOCHASTIC_LIGHTING,
+				Viewport::DEBUG_DRAW_STOCHASTIC_LIGHTING_SAMPLES,
 				Viewport::DEBUG_DRAW_SDFGI,
 				Viewport::DEBUG_DRAW_SDFGI_PROBES,
 				Viewport::DEBUG_DRAW_CLUSTER_OMNI_LIGHTS,
@@ -7102,6 +7108,11 @@ Node3DEditorViewport::Node3DEditorViewport(Node3DEditor *p_spatial_editor, int p
 	display_submenu->add_separator();
 	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Decal Atlas"), VIEW_DISPLAY_DEBUG_DECAL_ATLAS, SupportedRenderingMethods::FORWARD_PLUS_MOBILE);
 	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("AreaLight3D Atlas"), VIEW_DISPLAY_DEBUG_AREA_LIGHT_ATLAS, SupportedRenderingMethods::FORWARD_PLUS_MOBILE);
+	display_submenu->add_separator();
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Stochastic Lighting"), VIEW_DISPLAY_DEBUG_STOCHASTIC_LIGHTING, SupportedRenderingMethods::FORWARD_PLUS,
+			TTRC("Displays the lighting computed by stochastic lighting, without material colors.\nRequires stochastic lighting to be enabled in the Project Settings and at least one eligible light to have a visible effect."));
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("Stochastic Lighting Samples"), VIEW_DISPLAY_DEBUG_STOCHASTIC_LIGHTING_SAMPLES, SupportedRenderingMethods::FORWARD_PLUS,
+			TTRC("Displays a color that identifies the light(s) sampled for each pixel.\nRequires stochastic lighting to be enabled in the Project Settings and at least one eligible light to have a visible effect."));
 	display_submenu->add_separator();
 	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("VoxelGI Lighting"), VIEW_DISPLAY_DEBUG_VOXEL_GI_LIGHTING, SupportedRenderingMethods::FORWARD_PLUS,
 			TTRC("Requires a visible VoxelGI node that has been baked to have a visible effect."));

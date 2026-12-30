@@ -3243,6 +3243,22 @@
 		<member name="rendering/lights_and_shadows/positional_shadow/soft_shadow_filter_quality.mobile" type="int" setter="" getter="" default="0">
 			Lower-end override for [member rendering/lights_and_shadows/positional_shadow/soft_shadow_filter_quality] on mobile devices, due to performance concerns or driver support.
 		</member>
+		<member name="rendering/lights_and_shadows/stochastic_lighting/enabled" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], a fixed number of lights is randomly chosen and shaded for each pixel, instead of shading every light that affects it. Lights that contribute more are more likely to be chosen. This makes the cost of lighting depend much less on the number of overlapping lights, at the cost of visible noise. Noise can be reduced by increasing [member rendering/lights_and_shadows/stochastic_lighting/samples_per_pixel] or by using temporal antialiasing (see [member rendering/anti_aliasing/quality/use_taa]).
+			Only [OmniLight3D] and [SpotLight3D] nodes that meet all of the following conditions use stochastic lighting. All other lights are shaded normally:
+			- [member Light3D.shadow_enabled] and [member Light3D.light_negative] are [code]false[/code].
+			- [member Light3D.light_projector] is not set.
+			- [member Light3D.light_bake_mode] is not [constant Light3D.BAKE_STATIC].
+			- [member Light3D.light_cull_mask] has all layers enabled.
+			Transparent materials, and materials that use vertex shading, a custom [code]light()[/code] function, backlight, subsurface scattering transmittance, rim, clearcoat, anisotropy, shadow to opacity, or a toon or Lambert Wrap mode are always lit by every light. Reflection probes are also always lit by every light.
+			[b]Note:[/b] This property is experimental, and lighting may appear noisy as there is no dedicated denoiser yet.
+			[b]Note:[/b] Stochastic lighting uses the normal and roughness from the depth pre-pass, which is not affected by [Decal] nodes. The normal has limited precision, so highlights on very smooth materials may look different.
+			[b]Note:[/b] Stochastic lighting has no effect when using MSAA (see [member rendering/anti_aliasing/quality/msaa_3d]) or in XR.
+			[b]Note:[/b] Stochastic lighting is only supported in the Forward+ renderer, not Mobile or Compatibility.
+		</member>
+		<member name="rendering/lights_and_shadows/stochastic_lighting/samples_per_pixel" type="int" setter="" getter="" default="4">
+			The number of lights to shade for each pixel when [member rendering/lights_and_shadows/stochastic_lighting/enabled] is [code]true[/code]. Higher values reduce noise at the cost of performance.
+		</member>
 		<member name="rendering/lights_and_shadows/tighter_shadow_caster_culling" type="bool" setter="" getter="" default="true">
 			If [code]true[/code], items that cannot cast shadows into the view frustum will not be rendered into shadow maps.
 			This can increase performance.

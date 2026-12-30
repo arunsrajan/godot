@@ -1143,6 +1143,22 @@ uint cluster_get_range_clip_mask(uint i, uint z_min, uint z_max) {
 	return bitfieldInsert(uint(0), uint(0xFFFFFFFF), local_min, mask_width);
 }
 
+// Stochastic lighting stores light without the material color, so it can only be used by materials
+// whose response to light doesn't depend on anything else. Others shade every light.
+#if !defined(USE_VERTEX_LIGHTING) && !defined(LIGHT_CODE_USED) && !defined(LIGHT_BACKLIGHT_USED) && !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(LIGHT_ANISOTROPY_USED) && !defined(DIFFUSE_LAMBERT_WRAP) && !defined(DIFFUSE_TOON) && !defined(SPECULAR_TOON) && !defined(USE_SHADOW_TO_OPACITY) && !defined(USE_MULTIVIEW)
+#define STOCHASTIC_LIGHTING_SUPPORTED
+
+// Returns a mask of the lights in this item that come before the given light.
+uint cluster_get_lights_before_mask(uint i, uint light_index) {
+	uint first_index = i * 32;
+	if (light_index <= first_index) {
+		return 0;
+	}
+	uint count = light_index - first_index;
+	return count >= 32 ? 0xFFFFFFFF : (1u << count) - 1u;
+}
+#endif
+
 #endif //!MODE_RENDER DEPTH
 
 #if defined(MODE_RENDER_NORMAL_ROUGHNESS) || defined(MODE_RENDER_MATERIAL)
@@ -2799,12 +2815,25 @@ void fragment_shader(in SceneData scene_data) {
 
 		cluster_get_item_range(cluster_omni_offset + implementation_data.max_cluster_element_count_div_32 + cluster_z, item_min, item_max, item_from, item_to);
 
+#ifdef STOCHASTIC_LIGHTING_SUPPORTED
+		uint first_stochastic_light = implementation_data.first_stochastic_lights & 0xFFFFu;
+		if (sc_use_stochastic_lighting()) {
+			// Lights that use stochastic lighting are stored last, stop before them.
+			item_to = min(item_to, (first_stochastic_light + 31) >> 5);
+		}
+#endif
+
 		item_from = subgroupBroadcastFirst(subgroupMin(item_from));
 		item_to = subgroupBroadcastFirst(subgroupMax(item_to));
 
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_omni_offset + i];
 			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
+#ifdef STOCHASTIC_LIGHTING_SUPPORTED
+			if (sc_use_stochastic_lighting()) {
+				mask &= cluster_get_lights_before_mask(i, first_stochastic_light);
+			}
+#endif
 
 			uint merged_mask = subgroupBroadcastFirst(subgroupOr(mask));
 			while (merged_mask != 0) {
@@ -2860,12 +2889,25 @@ void fragment_shader(in SceneData scene_data) {
 
 		cluster_get_item_range(cluster_spot_offset + implementation_data.max_cluster_element_count_div_32 + cluster_z, item_min, item_max, item_from, item_to);
 
+#ifdef STOCHASTIC_LIGHTING_SUPPORTED
+		uint first_stochastic_light = implementation_data.first_stochastic_lights >> 16;
+		if (sc_use_stochastic_lighting()) {
+			// Lights that use stochastic lighting are stored last, stop before them.
+			item_to = min(item_to, (first_stochastic_light + 31) >> 5);
+		}
+#endif
+
 		item_from = subgroupBroadcastFirst(subgroupMin(item_from));
 		item_to = subgroupBroadcastFirst(subgroupMax(item_to));
 
 		for (uint i = item_from; i < item_to; i++) {
 			uint mask = cluster_buffer.data[cluster_spot_offset + i];
 			mask &= cluster_get_range_clip_mask(i, item_min, item_max);
+#ifdef STOCHASTIC_LIGHTING_SUPPORTED
+			if (sc_use_stochastic_lighting()) {
+				mask &= cluster_get_lights_before_mask(i, first_stochastic_light);
+			}
+#endif
 
 			uint merged_mask = subgroupBroadcastFirst(subgroupOr(mask));
 			while (merged_mask != 0) {
@@ -2909,6 +2951,23 @@ void fragment_shader(in SceneData scene_data) {
 			}
 		}
 	}
+
+#ifdef STOCHASTIC_LIGHTING_SUPPORTED
+	if (sc_use_stochastic_lighting()) {
+		vec4 stochastic_diffuse = texelFetch(sampler2DArray(stochastic_lighting_buffer, SAMPLER_NEAREST_CLAMP), ivec3(gl_FragCoord.xy, 0), 0);
+#ifdef DIFFUSE_BURLEY
+		diffuse_light += stochastic_diffuse.rgb * stochastic_diffuse.a;
+#else
+		diffuse_light += stochastic_diffuse.rgb;
+#endif
+
+#if defined(SPECULAR_SCHLICK_GGX) && !defined(SPECULAR_DISABLED)
+		vec4 stochastic_specular = texelFetch(sampler2DArray(stochastic_lighting_buffer, SAMPLER_NEAREST_CLAMP), ivec3(gl_FragCoord.xy, 1), 0);
+		float stochastic_f90 = clamp(dot(f0, vec3(50.0 * 0.33)), metallic, 1.0);
+		direct_specular_light += stochastic_specular.rgb * mix(f0, vec3(stochastic_f90), stochastic_specular.a) * energy_compensation;
+#endif
+	}
+#endif // STOCHASTIC_LIGHTING_SUPPORTED
 
 	if (sc_cluster_has_area_light()) { // area lights
 

@@ -726,7 +726,36 @@ void LightStorage::set_max_lights(const uint32_t p_max_lights) {
 	directional_light_buffer = RD::get_singleton()->uniform_buffer_create(directional_light_buffer_size);
 }
 
-void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows) {
+bool LightStorage::_light_can_use_stochastic_lighting(const Light *p_light) {
+	if (p_light->type != RSE::LIGHT_OMNI && p_light->type != RSE::LIGHT_SPOT) {
+		return false;
+	}
+
+	// These depend on data that's not available outside of the scene shader (such as the layers of the object),
+	// or are not supported yet.
+	return !p_light->shadow &&
+			!p_light->projector.is_valid() &&
+			!p_light->negative &&
+			p_light->param[RSE::LIGHT_PARAM_ENERGY] >= 0.0 &&
+			p_light->cull_mask == 0xFFFFFFFF &&
+			p_light->bake_mode != RSE::LIGHT_BAKE_STATIC;
+}
+
+bool LightStorage::has_stochastic_lights(const PagedArray<RID> &p_lights) const {
+	for (uint64_t i = 0; i < p_lights.size(); i++) {
+		const LightInstance *light_instance = light_instance_owner.get_or_null(p_lights[i]);
+		if (!light_instance) {
+			continue;
+		}
+		const Light *light = light_owner.get_or_null(light_instance->light);
+		if (light && _light_can_use_stochastic_lighting(light)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const PagedArray<RID> &p_lights, const Transform3D &p_camera_transform, RID p_shadow_atlas, bool p_using_shadows, uint32_t &r_directional_light_count, uint32_t &r_positional_light_count, bool &r_directional_light_soft_shadows, bool p_use_stochastic_lighting) {
 	ForwardIDStorage *forward_id_storage = ForwardIDStorage::get_singleton();
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 
@@ -738,6 +767,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	omni_light_count = 0;
 	spot_light_count = 0;
 	area_light_count = 0;
+	stochastic_omni_light_count = 0;
+	stochastic_spot_light_count = 0;
 	uint32_t directional_contact_shadows_count = 0;
 
 	r_directional_light_soft_shadows = false;
@@ -906,6 +937,10 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				omni_light_sort[omni_light_count].light_instance = light_instance;
 				omni_light_sort[omni_light_count].light = light;
 				omni_light_sort[omni_light_count].depth = distance;
+				omni_light_sort[omni_light_count].stochastic = p_use_stochastic_lighting && _light_can_use_stochastic_lighting(light);
+				if (omni_light_sort[omni_light_count].stochastic) {
+					stochastic_omni_light_count++;
+				}
 				omni_light_count++;
 			} break;
 			case RSE::LIGHT_SPOT: {
@@ -931,6 +966,10 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				spot_light_sort[spot_light_count].light_instance = light_instance;
 				spot_light_sort[spot_light_count].light = light;
 				spot_light_sort[spot_light_count].depth = distance;
+				spot_light_sort[spot_light_count].stochastic = p_use_stochastic_lighting && _light_can_use_stochastic_lighting(light);
+				if (spot_light_sort[spot_light_count].stochastic) {
+					stochastic_spot_light_count++;
+				}
 				spot_light_count++;
 			} break;
 			case RSE::LIGHT_AREA: {
