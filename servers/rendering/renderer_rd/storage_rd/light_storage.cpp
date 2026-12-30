@@ -733,8 +733,7 @@ bool LightStorage::_light_can_use_stochastic_lighting(const Light *p_light) {
 
 	// These depend on data that's not available outside of the scene shader (such as the layers of the object),
 	// or are not supported yet.
-	return !p_light->shadow &&
-			!p_light->projector.is_valid() &&
+	return !p_light->projector.is_valid() &&
 			!p_light->negative &&
 			p_light->param[RSE::LIGHT_PARAM_ENERGY] >= 0.0 &&
 			p_light->cull_mask == 0xFFFFFFFF &&
@@ -1158,6 +1157,8 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			}
 		}
 		light_data.mask = light->cull_mask;
+		// Must stay the same between frames, unlike the index. It doesn't have to be unique.
+		light_data.stochastic_lighting_id = light_instance->self.get_local_index() % 64;
 
 		light_data.atlas_rect[0] = 0;
 		light_data.atlas_rect[1] = 0;

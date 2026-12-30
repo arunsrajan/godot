@@ -3247,20 +3247,23 @@
 			The quality of the denoiser used when [member rendering/lights_and_shadows/stochastic_lighting/enabled] is [code]true[/code]. Higher values filter a larger area around each pixel, which reduces noise in areas that just became visible at the cost of performance. If set to [b]Disabled[/b], noise is not reduced in any way, which also uses less video memory.
 		</member>
 		<member name="rendering/lights_and_shadows/stochastic_lighting/enabled" type="bool" setter="" getter="" default="false">
-			If [code]true[/code], a fixed number of lights is randomly chosen and shaded for each pixel, instead of shading every light that affects it. Lights that contribute more are more likely to be chosen. The resulting noise is removed by a denoiser (see [member rendering/lights_and_shadows/stochastic_lighting/denoiser_quality]).
+			If [code]true[/code], shadows are only calculated for a fixed number of randomly chosen lights for each pixel, instead of for every light that affects it. Lights that contribute more are more likely to be chosen. If there are many lights in the same place, only the most important ones are shaded by every pixel, and others are also randomly chosen. The resulting noise is removed by a denoiser (see [member rendering/lights_and_shadows/stochastic_lighting/denoiser_quality]).
 			Only [OmniLight3D] and [SpotLight3D] nodes that meet all of the following conditions use stochastic lighting. All other lights are shaded normally:
-			- [member Light3D.shadow_enabled] and [member Light3D.light_negative] are [code]false[/code].
+			- [member Light3D.light_negative] is [code]false[/code].
 			- [member Light3D.light_projector] is not set.
 			- [member Light3D.light_bake_mode] is not [constant Light3D.BAKE_STATIC].
 			- [member Light3D.light_cull_mask] has all layers enabled.
 			Transparent materials, and materials that use vertex shading, a custom [code]light()[/code] function, backlight, subsurface scattering transmittance, rim, clearcoat, anisotropy, shadow to opacity, or a toon or Lambert Wrap mode are always lit by every light. Reflection probes are also always lit by every light.
-			[b]Note:[/b] This property is experimental. All lights near a pixel are still evaluated to choose which ones to shade, so it may not improve performance.
+			[b]Note:[/b] This property is experimental. It has a cost even if there are few lights, so it can reduce performance unless many lights with shadows overlap. Shadow maps are still rendered for every light that casts shadows.
 			[b]Note:[/b] Stochastic lighting uses the normal and roughness from the depth pre-pass, which is not affected by [Decal] nodes. The normal has limited precision, so highlights on very smooth materials may look different.
 			[b]Note:[/b] Stochastic lighting has no effect when using MSAA (see [member rendering/anti_aliasing/quality/msaa_3d]) or in XR.
 			[b]Note:[/b] Stochastic lighting is only supported in the Forward+ renderer, not Mobile or Compatibility.
 		</member>
 		<member name="rendering/lights_and_shadows/stochastic_lighting/samples_per_pixel" type="int" setter="" getter="" default="4">
-			The number of lights to shade for each pixel when [member rendering/lights_and_shadows/stochastic_lighting/enabled] is [code]true[/code]. Higher values reduce noise at the cost of performance.
+			The number of lights whose shadow is calculated for each pixel when [member rendering/lights_and_shadows/stochastic_lighting/enabled] is [code]true[/code]. Higher values reduce noise at the cost of performance.
+		</member>
+		<member name="rendering/lights_and_shadows/stochastic_lighting/screen_space_shadows" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], a short ray is traced in screen space for each light that is chosen when [member rendering/lights_and_shadows/stochastic_lighting/enabled] is [code]true[/code]. This adds shadows for details that are too small for shadow maps, at the cost of performance. Objects that are not visible on screen don't cast this type of shadow. This only affects lights with [member Light3D.shadow_enabled] set to [code]true[/code].
 		</member>
 		<member name="rendering/lights_and_shadows/tighter_shadow_caster_culling" type="bool" setter="" getter="" default="true">
 			If [code]true[/code], items that cannot cast shadows into the view frustum will not be rendered into shadow maps.

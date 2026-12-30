@@ -1145,7 +1145,7 @@ uint cluster_get_range_clip_mask(uint i, uint z_min, uint z_max) {
 
 // Stochastic lighting stores light without the material color, so it can only be used by materials
 // whose response to light doesn't depend on anything else. Others shade every light.
-#if !defined(USE_VERTEX_LIGHTING) && !defined(LIGHT_CODE_USED) && !defined(LIGHT_BACKLIGHT_USED) && !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(LIGHT_ANISOTROPY_USED) && !defined(DIFFUSE_LAMBERT_WRAP) && !defined(DIFFUSE_TOON) && !defined(SPECULAR_TOON) && !defined(USE_SHADOW_TO_OPACITY) && !defined(USE_MULTIVIEW)
+#if !defined(USE_VERTEX_LIGHTING) && !defined(LIGHT_CODE_USED) && !defined(LIGHT_BACKLIGHT_USED) && !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(LIGHT_ANISOTROPY_USED) && !defined(DIFFUSE_LAMBERT_WRAP) && !defined(DIFFUSE_TOON) && !defined(SPECULAR_TOON) && !defined(USE_SHADOW_TO_OPACITY) && !defined(SHADOWS_DISABLED) && !defined(USE_MULTIVIEW)
 #define STOCHASTIC_LIGHTING_SUPPORTED
 
 // Returns a mask of the lights in this item that come before the given light.

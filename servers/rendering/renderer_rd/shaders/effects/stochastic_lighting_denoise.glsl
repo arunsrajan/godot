@@ -13,6 +13,7 @@
 //
 // History layers:
 // - Diffuse and specular: RGB is the ratio, A is the average of its squared luminance.
+//   All are negative if the pixel must be ignored.
 // - Surface: RG is the octahedral-encoded normal, B is the depth in view space, A is the number of accumulated frames.
 //   This is 0 if the pixel must be ignored.
 
@@ -22,8 +23,8 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 // Limits how long it takes to react to changes in the ratio.
 #define MAX_ACCUMULATED_FRAMES 32.0
-// Variance can't be known without having accumulated a few frames.
-#define MIN_FRAMES_FOR_VARIANCE 4.0
+// Variance can't be known from a single frame, so start with a high value.
+#define INITIAL_VARIANCE 1.0
 
 #define HALF_MAX 65504.0
 
@@ -35,7 +36,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std140) uniform Params {
 	mat4 view_to_previous_view;
-	mat4 previous_projection;
+	mat4 reprojection; // Previous projection, but with the jitter of this frame.
 
 	vec4 view_position_params; // Scale and offset from UV to view position at depth 1.0.
 	vec4 previous_view_position_params;
@@ -108,6 +109,66 @@ vec3 get_view_position(ivec2 pixel, float depth, vec4 position_params) {
 
 #ifdef MODE_TEMPORAL
 
+// Returns how much of the history can be kept, which is less if lighting has changed (for example due to a moving shadow).
+//
+// To tell apart changes from noise, this compares the average of many pixels in this frame to the average of the same
+// ones in the history. Details that don't change are part of both, so they have no influence.
+// `r_max_ratio` is the highest ratio of the surrounding pixels in this frame.
+float get_history_confidence(ivec2 pixel, ivec2 previous_pixel, out vec3 r_max_ratio) {
+	r_max_ratio = vec3(0.0);
+	const int RADIUS = 2;
+	const int STEP = 2; // Consider a larger area without having to read every pixel.
+	vec3 sum = vec3(0.0);
+	vec3 history_sum = vec3(0.0);
+	float variance_sum = 0.0;
+	float count = 0.0;
+	for (int y = -RADIUS; y <= RADIUS; y++) {
+		for (int x = -RADIUS; x <= RADIUS; x++) {
+			ivec2 offset = ivec2(x, y) * STEP;
+			ivec2 tap_pixel = pixel + offset;
+			ivec2 previous_tap_pixel = previous_pixel + offset;
+			if (any(lessThan(min(tap_pixel, previous_tap_pixel), ivec2(0))) || any(greaterThanEqual(max(tap_pixel, previous_tap_pixel), params.screen_size))) {
+				continue;
+			}
+			vec4 tap = texelFetch(diffuse_input, tap_pixel, 0);
+			vec4 history_tap = texelFetch(diffuse_history, previous_tap_pixel, 0);
+			if (tap.a == 0.0 || history_tap.a < 0.0) { // Not lit.
+				continue;
+			}
+			float history_average = ratio_luminance(history_tap.rgb);
+			sum += tap.rgb;
+			if (x != 0 || y != 0) {
+				r_max_ratio = max(r_max_ratio, tap.rgb);
+			}
+			history_sum += history_tap.rgb;
+			variance_sum += max(history_tap.a - history_average * history_average, 0.0);
+			count += 1.0;
+		}
+	}
+
+	if (count < 2.0) {
+		r_max_ratio = vec3(HALF_MAX);
+		return 1.0;
+	}
+	vec3 difference = abs(sum - history_sum) / count;
+	// Standard error of the average. The minimum value ignores small changes, which are hard to see,
+	// and accounts for noise shared by all pixels of a tile when there are many lights.
+	float standard_error = sqrt(variance_sum) / count + 0.01;
+	// A single channel has more noise than the average of all.
+	float relevant_difference = max(ratio_luminance(difference), max(max(difference.r, difference.g), difference.b) * 0.6);
+	return 1.0 - smoothstep(1.0, 3.0, relevant_difference / standard_error);
+}
+
+vec4 accumulate(vec4 history, vec4 value, float frames, float history_confidence) {
+	vec4 result = mix(history, value, 1.0 / frames);
+	// If lighting has changed, the amount of noise is still about the same, only its average is different.
+	float history_average = ratio_luminance(history.rgb);
+	float average = ratio_luminance(result.rgb);
+	float variance = max(history.a - history_average * history_average, 0.0);
+	result.a = mix(average * average + variance, result.a, history_confidence);
+	return result;
+}
+
 void main() {
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
 	if (any(greaterThanEqual(pixel, params.screen_size))) {
@@ -117,8 +178,8 @@ void main() {
 	float raw_depth = texelFetch(depth_buffer, pixel, 0).r;
 	vec4 diffuse = texelFetch(diffuse_input, pixel, 0);
 	if (raw_depth == 0.0 || diffuse.a == 0.0) { // Sky, or not lit.
-		imageStore(diffuse_output, pixel, vec4(1.0));
-		imageStore(specular_output, pixel, vec4(1.0));
+		imageStore(diffuse_output, pixel, vec4(-1.0));
+		imageStore(specular_output, pixel, vec4(-1.0));
 		imageStore(surface_output, pixel, vec4(0.0));
 		return;
 	}
@@ -137,11 +198,12 @@ void main() {
 	vec4 history_specular = vec4(0.0);
 	float history_frames = 0.0;
 	float history_weight = 0.0;
+	float history_confidence = 1.0;
 
 	if (bool(params.flags & FLAG_HISTORY_VALID)) {
 		vec3 previous_position = (params.view_to_previous_view * vec4(get_view_position(pixel, depth, params.view_position_params), 1.0)).xyz;
 		vec3 previous_normal = mat3(params.view_to_previous_view) * normal;
-		vec4 previous_clip = params.previous_projection * vec4(previous_position, 1.0);
+		vec4 previous_clip = params.reprojection * vec4(previous_position, 1.0);
 
 		if (previous_clip.w > 0.0) {
 			vec2 previous_pixel = (previous_clip.xy / previous_clip.w * 0.5 + 0.5) * vec2(params.screen_size) - 0.5;
@@ -178,14 +240,35 @@ void main() {
 				history_frames += tap_surface.a * tap_weight;
 				history_weight += tap_weight;
 			}
+
+			if (history_weight > 0.01) {
+				vec3 max_ratio;
+				history_confidence = get_history_confidence(pixel, ivec2(round(previous_pixel)), max_ratio);
+				if (history_confidence < 1.0) {
+					// Without much history, a single sample that is far brighter than all others would be visible.
+					vec3 max_specular_ratio = vec3(0.0);
+					for (int i = 0; i < 4; i++) {
+						ivec2 tap_pixel = pixel + (ivec2(i & 1, i >> 1) * 2 - 1);
+						tap_pixel = clamp(tap_pixel, ivec2(0), params.screen_size - 1);
+						max_specular_ratio = max(max_specular_ratio, texelFetch(specular_input, tap_pixel, 0).rgb);
+					}
+					new_diffuse.rgb = min(new_diffuse.rgb, max_ratio);
+					new_specular.rgb = min(new_specular.rgb, max_specular_ratio);
+					new_diffuse.a = min(ratio_luminance(new_diffuse.rgb) * ratio_luminance(new_diffuse.rgb), HALF_MAX);
+					new_specular.a = min(ratio_luminance(new_specular.rgb) * ratio_luminance(new_specular.rgb), HALF_MAX);
+				}
+			}
 		}
 	}
 
 	float frames = 1.0;
 	if (history_weight > 0.01) {
-		frames = min(history_frames / history_weight + 1.0, MAX_ACCUMULATED_FRAMES);
-		new_diffuse = mix(history_diffuse / history_weight, new_diffuse, 1.0 / frames);
-		new_specular = mix(history_specular / history_weight, new_specular, 1.0 / frames);
+		frames = min(history_frames / history_weight * history_confidence + 1.0, MAX_ACCUMULATED_FRAMES);
+		new_diffuse = accumulate(history_diffuse / history_weight, new_diffuse, frames, history_confidence);
+		new_specular = accumulate(history_specular / history_weight, new_specular, frames, history_confidence);
+	} else {
+		new_diffuse.a += INITIAL_VARIANCE;
+		new_specular.a += INITIAL_VARIANCE;
 	}
 
 	imageStore(diffuse_output, pixel, round_to_half(new_diffuse));
@@ -203,9 +286,6 @@ vec4 load_ratio(sampler2D input_buffer, ivec2 pixel, float frames) {
 	if (bool(push_constant.flags & SPATIAL_FLAG_FIRST)) {
 		float average = ratio_luminance(ratio.rgb);
 		float variance = max(ratio.a - average * average, 0.0);
-		if (frames < MIN_FRAMES_FOR_VARIANCE) {
-			variance = max(variance, 1.0);
-		}
 		ratio.a = variance / frames;
 	}
 	return ratio;

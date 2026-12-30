@@ -1595,10 +1595,14 @@ void RenderForwardClustered::_process_stochastic_lighting(const RenderDataRD *p_
 	settings.orthogonal = p_render_data->scene_data->cam_orthogonal;
 	settings.z_far = p_render_data->scene_data->z_far;
 	{
-		Projection previous_correction;
-		previous_correction.set_depth_correction(p_render_data->scene_data->flip_y);
-		previous_correction.add_jitter_offset(p_render_data->scene_data->prev_taa_jitter);
-		settings.previous_projection = previous_correction * p_render_data->scene_data->prev_cam_projection;
+		Projection correction;
+		correction.set_depth_correction(p_render_data->scene_data->flip_y);
+		Projection previous_jitter;
+		previous_jitter.add_jitter_offset(p_render_data->scene_data->prev_taa_jitter);
+		settings.previous_projection = previous_jitter * correction * p_render_data->scene_data->prev_cam_projection;
+		Projection jitter;
+		jitter.add_jitter_offset(p_render_data->scene_data->taa_jitter);
+		settings.reprojection = jitter * correction * p_render_data->scene_data->prev_cam_projection;
 		settings.view_to_previous_view = p_render_data->scene_data->prev_cam_transform.affine_inverse() * p_render_data->scene_data->cam_transform;
 	}
 	settings.denoiser_quality = RendererRD::StochasticLighting::DenoiserQuality(GLOBAL_GET_CACHED(int, "rendering/lights_and_shadows/stochastic_lighting/denoiser_quality"));
@@ -1610,6 +1614,17 @@ void RenderForwardClustered::_process_stochastic_lighting(const RenderDataRD *p_
 	settings.cluster_buffer = current_cluster_builder->get_cluster_buffer();
 	settings.cluster_size = current_cluster_builder->get_cluster_size();
 	settings.max_cluster_elements = current_cluster_builder->get_max_cluster_elements();
+	if (light_storage->owns_shadow_atlas(p_render_data->shadow_atlas)) {
+		settings.shadow_atlas = light_storage->shadow_atlas_get_texture(p_render_data->shadow_atlas);
+		const int shadow_atlas_size = light_storage->shadow_atlas_get_size(p_render_data->shadow_atlas);
+		settings.shadow_atlas_size = Size2i(shadow_atlas_size, shadow_atlas_size);
+	}
+	if (settings.shadow_atlas.is_null()) {
+		settings.shadow_atlas = RendererRD::TextureStorage::get_singleton()->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_DEPTH);
+	}
+	settings.shadow_sampler = shadow_sampler;
+	settings.filter_shadows = soft_shadow_samples_get() > 0;
+	settings.screen_space_shadows = GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lighting/screen_space_shadows");
 	settings.sample_count = GLOBAL_GET_CACHED(uint32_t, "rendering/lights_and_shadows/stochastic_lighting/samples_per_pixel");
 	settings.frame = RSG::rasterizer->get_frame_number();
 	settings.debug_samples = get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_STOCHASTIC_LIGHTING_SAMPLES;
@@ -1801,7 +1816,7 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	if (p_use_stochastic_lighting && light_storage->get_stochastic_light_count() > 0) {
 		_process_stochastic_lighting(p_render_data, p_normal_roughness_slices[0]);
 	} else if (rb_data.is_valid()) {
-		rb_data->stochastic_lighting_data.history_valid = false;
+		rb_data->stochastic_lighting_data.invalidate_history();
 	}
 
 	if (rb_data.is_valid()) {

@@ -38,6 +38,9 @@
 #define RB_SCOPE_STOCHASTIC_LIGHTING SNAME("rb_stochastic_lighting")
 
 #define RB_STOCHASTIC_LIGHTING SNAME("lighting")
+#define RB_STOCHASTIC_LIGHTING_TILES SNAME("tiles")
+#define RB_STOCHASTIC_LIGHTING_VISIBLE_LIGHTS_0 SNAME("visible_lights_0")
+#define RB_STOCHASTIC_LIGHTING_VISIBLE_LIGHTS_1 SNAME("visible_lights_1")
 #define RB_STOCHASTIC_LIGHTING_RATIO SNAME("ratio")
 #define RB_STOCHASTIC_LIGHTING_HISTORY_0 SNAME("history_0")
 #define RB_STOCHASTIC_LIGHTING_HISTORY_1 SNAME("history_1")
@@ -65,8 +68,16 @@ public:
 	// State that must be kept for each viewport.
 	struct RenderBuffers {
 		uint32_t history_index = 0;
+		uint32_t visible_lights_index = 0;
+		bool visible_lights_valid = false;
 		bool history_orthogonal = false;
-		bool history_valid = false; // Must be set to `false` if a frame is rendered without stochastic lighting.
+		bool history_valid = false;
+
+		// Must be called if a frame is rendered without stochastic lighting.
+		void invalidate_history() {
+			visible_lights_valid = false;
+			history_valid = false;
+		}
 	};
 
 	struct Settings {
@@ -76,6 +87,9 @@ public:
 
 		// Only used by the denoiser.
 		Projection previous_projection;
+		// Previous projection with the jitter of the current frame. This keeps jitter from moving pixels in the history,
+		// as interpolating it every frame would blur shadows.
+		Projection reprojection;
 		Transform3D view_to_previous_view;
 		DenoiserQuality denoiser_quality = DENOISER_QUALITY_DISABLED;
 
@@ -90,6 +104,12 @@ public:
 		uint32_t cluster_size = 0;
 		uint32_t max_cluster_elements = 0;
 
+		RID shadow_atlas; // Depth texture.
+		RID shadow_sampler;
+		Size2i shadow_atlas_size;
+		bool filter_shadows = true;
+		bool screen_space_shadows = false;
+
 		uint32_t sample_count = 1;
 		uint32_t frame = 0;
 		bool debug_samples = false;
@@ -101,13 +121,22 @@ public:
 	void process(Ref<RenderSceneBuffersRD> p_render_buffers, RenderBuffers &r_state, const Settings &p_settings);
 
 private:
+	// Must match the shader.
+	static constexpr uint32_t TILE_SIZE = 8;
+	static constexpr uint32_t TILE_LAYERS = 36;
+
 	enum Flags {
-		FLAG_DEBUG_SAMPLES = 1 << 0,
+		FLAG_ORTHOGONAL = 1 << 0,
+		FLAG_DEBUG_SAMPLES = 1 << 1,
+		FLAG_VISIBLE_LIGHTS_VALID = 1 << 2,
+		FLAG_FILTER_SHADOWS = 1 << 3,
+		FLAG_SCREEN_SPACE_SHADOWS = 1 << 4,
 	};
 
 	// Must match the shader.
-	struct PushConstant {
-		float inv_projection[16];
+	struct UBO {
+		float view_position_params[4];
+		float depth_params[4];
 
 		int32_t screen_size[2];
 		uint32_t cluster_shift;
@@ -120,14 +149,17 @@ private:
 
 		float z_far;
 		uint32_t sample_count;
-		uint32_t frame_and_flags;
-		uint32_t pad;
+		uint32_t frame;
+		uint32_t flags;
+
+		float shadow_atlas_pixel_size[2];
+		uint32_t pad[2];
 	};
-	static_assert(sizeof(PushConstant) <= 128, "Push constant can't be larger than 128 bytes.");
 
 	enum SampleMode {
-		SAMPLE_MODE_DEFAULT,
-		SAMPLE_MODE_DENOISER,
+		SAMPLE_MODE_TILES,
+		SAMPLE_MODE_LIGHTING,
+		SAMPLE_MODE_LIGHTING_DENOISER,
 		SAMPLE_MODE_MAX,
 	};
 
@@ -157,7 +189,7 @@ private:
 	// Must match the shader.
 	struct DenoiseUBO {
 		float view_to_previous_view[16];
-		float previous_projection[16];
+		float reprojection[16];
 		float view_position_params[4];
 		float previous_view_position_params[4];
 		float depth_params[4];
@@ -175,6 +207,7 @@ private:
 
 	StochasticLightingShaderRD shader;
 	RID shader_version;
+	RID uniform_buffer;
 	PipelineDeferredRD pipelines[SAMPLE_MODE_MAX];
 
 	StochasticLightingDenoiseShaderRD denoise_shader;
