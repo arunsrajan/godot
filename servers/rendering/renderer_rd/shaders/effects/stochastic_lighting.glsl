@@ -493,8 +493,7 @@ struct Lighting {
 };
 
 #ifdef USE_PROJECTORS
-// How much the position changes between pixels, only valid if the current pixel uses any light with a projector.
-bool position_derivatives_valid = false;
+// How much the position changes between pixels.
 vec3 position_ddx;
 vec3 position_ddy;
 
@@ -545,12 +544,6 @@ vec3 get_projector_color(LightData light, bool is_spot, vec3 position) {
 
 	vec4 color;
 	if (bool(params.flags & FLAG_PROJECTOR_MIPMAPS)) {
-		if (!position_derivatives_valid) {
-			ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-			position_ddx = get_position_derivative(pixel, ivec2(1, 0), position);
-			position_ddy = get_position_derivative(pixel, ivec2(0, 1), position);
-			position_derivatives_valid = true;
-		}
 		vec2 uv_ddx = get_projector_uv(light, is_spot, position + position_ddx) - uv;
 		vec2 uv_ddy = get_projector_uv(light, is_spot, position + position_ddy) - uv;
 		color = textureGrad(projector_atlas, uv + offset, uv_ddx, uv_ddy);
@@ -769,7 +762,8 @@ float get_spot_shadow(LightData light, Surface surface, vec2 random) {
 
 #ifdef USE_RAY_TRACED_SHADOWS
 // This does the same as the functions in `ray_traced_shadow_inc.glsl`. However, some NVIDIA drivers compile this shader incorrectly when
-// using them together with the denoiser, and no ray hits anything. Test any change here on such a GPU, with and without the denoiser.
+// using them together with the denoiser, and no ray hits anything. Test any change to this shader on such a GPU, with and without the
+// denoiser and projectors. Start the project at least twice, as this may only happen once the driver has cached the shader.
 float get_ray_traced_shadow(LightData light, Surface surface, vec2 random) {
 	// Avoid self-shadowing. The error of the position, and of meshes that are rasterized with a lower level of detail, is relative to the size of a pixel.
 	float depth = bool(params.flags & FLAG_ORTHOGONAL) ? 1.0 : -surface.position.z;
@@ -875,6 +869,11 @@ void shade_pixel(ivec2 pixel, ivec2 tile) {
 	surface.position = get_view_position(vec2(pixel) + 0.5, get_view_depth(raw_depth));
 	surface.normal = normalize(normal_roughness.xyz * 2.0 - 1.0);
 	surface.view = -normalize(surface.position);
+#ifdef USE_PROJECTORS
+	// Don't move this to where it's used. Some NVIDIA drivers then compile the shader incorrectly, see `get_ray_traced_shadow()`.
+	position_ddx = get_position_derivative(pixel, ivec2(1, 0), surface.position);
+	position_ddy = get_position_derivative(pixel, ivec2(0, 1), surface.position);
+#endif
 	// The upper half of the range is used by dynamic objects.
 	surface.diffuse_roughness = (normal_roughness.w > 0.5 ? 1.0 - normal_roughness.w : normal_roughness.w) / (127.0 / 255.0);
 	surface.roughness = clamp(surface.diffuse_roughness, ROUGHNESS_MIN, 1.0);
