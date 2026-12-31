@@ -14,7 +14,12 @@
 //
 // The time spent here is mostly due to reading textures. Everything that is read for many pixels is packed as tightly as possible.
 
+#ifdef MODE_TILES
+// One workgroup for each tile, and one thread for each pixel that is used.
+layout(local_size_x = 4, local_size_y = 8, local_size_z = 1) in;
+#else
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#endif
 
 #include "../oct_inc.glsl"
 #include "stochastic_lighting_inc.glsl"
@@ -151,73 +156,85 @@ bool reproject(vec3 position, out vec3 r_previous_position, out vec2 r_previous_
 
 #ifdef MODE_TILES
 
-// To tell apart changes in lighting from noise, this compares the average of many pixels in this frame to the average of the same
-// ones in the history. Details that don't change are part of both, so they have no influence.
-void main() {
-	ivec2 tile = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 tile_count = (params.screen_size + TILE_SIZE - 1) / TILE_SIZE;
-	if (any(greaterThanEqual(tile, tile_count))) {
+#define THREAD_COUNT (gl_WorkGroupSize.x * gl_WorkGroupSize.y)
+
+// The ratio and variance, the ratio and count, and the position in the previous frame.
+shared vec4 shared_history[THREAD_COUNT];
+shared vec4 shared_ratio[THREAD_COUNT];
+shared vec2 shared_previous_pixel[THREAD_COUNT];
+
+// Reads a single pixel, and stores it for the entire workgroup if it can be compared to the history.
+void load_pixel(ivec2 tile) {
+	// Half of the pixels are enough, use a checkerboard pattern.
+	ivec2 pixel = tile * TILE_SIZE + ivec2(gl_LocalInvocationID.x * 2 + (gl_LocalInvocationID.y & 1), gl_LocalInvocationID.y);
+	if (!bool(params.flags & FLAG_HISTORY_VALID) || any(greaterThanEqual(pixel, params.screen_size))) {
+		return;
+	}
+	uint packed_ratio = texelFetch(ratio_input, pixel, 0).r;
+	if (packed_ratio == RATIO_NOT_LIT) {
+		return;
+	}
+	float depth = get_view_depth(texelFetch(depth_buffer, pixel, 0).r);
+	vec3 previous_position;
+	vec2 previous_position_pixel;
+	if (!reproject(get_view_position(pixel, depth, params.view_position_params), previous_position, previous_position_pixel)) {
+		return;
+	}
+	ivec2 previous_pixel = ivec2(round(previous_position_pixel));
+	if (any(lessThan(previous_pixel, ivec2(0))) || any(greaterThanEqual(previous_pixel, params.screen_size))) {
+		return;
+	}
+	uint previous_surface = texelFetch(surface_history, previous_pixel, 0).r;
+	if (previous_surface == 0 || abs(get_surface_depth(previous_surface) + previous_position.z) > 0.02 * abs(previous_position.z)) {
 		return;
 	}
 
-	bool history_valid = bool(params.flags & FLAG_HISTORY_VALID);
-	bool noisy = !history_valid;
+	vec4 history = texelFetch(diffuse_history, previous_pixel, 0);
+	float history_average = ratio_luminance(history.rgb);
+	shared_history[gl_LocalInvocationIndex] = vec4(history.rgb, max(history.a - history_average * history_average, 0.0));
+	shared_ratio[gl_LocalInvocationIndex] = vec4(unpack_ratio(packed_ratio), 1.0);
+	shared_previous_pixel[gl_LocalInvocationIndex] = previous_position_pixel;
+}
+
+// To tell apart changes in lighting from noise, this compares the average of many pixels in this frame to the average of the same
+// ones in the history. Details that don't change are part of both, so they have no influence.
+void main() {
+	ivec2 tile = ivec2(gl_WorkGroupID.xy);
+
+	shared_history[gl_LocalInvocationIndex] = vec4(0.0);
+	shared_ratio[gl_LocalInvocationIndex] = vec4(0.0);
+	shared_previous_pixel[gl_LocalInvocationIndex] = vec2(0.0);
+	load_pixel(tile);
+	memoryBarrierShared();
+	barrier();
+	if (gl_LocalInvocationIndex != 0) {
+		return;
+	}
+
+	ivec2 tile_count = (params.screen_size + TILE_SIZE - 1) / TILE_SIZE;
+	bool noisy = !bool(params.flags & FLAG_HISTORY_VALID);
 	for (int y = -1; y <= 1; y++) {
 		for (int x = -1; x <= 1; x++) {
 			noisy = noisy || texelFetch(noisy_tiles, clamp(tile + ivec2(x, y), ivec2(0), tile_count - 1), 0).r != 0;
 		}
 	}
 
-	vec3 sum = vec3(0.0);
-	vec3 history_sum = vec3(0.0);
-	float variance_sum = 0.0;
-	float count = 0.0;
+	vec4 history_sum = vec4(0.0);
+	vec4 ratio_sum = vec4(0.0);
 	vec2 previous_pixel_sum = vec2(0.0);
-
-	if (history_valid) {
-		// Half of the pixels are enough, use a checkerboard pattern.
-		for (int i = 0; i < TILE_SIZE * TILE_SIZE / 2; i++) {
-			int y = i / (TILE_SIZE / 2);
-			int x = (i % (TILE_SIZE / 2)) * 2 + (y & 1);
-			ivec2 pixel = tile * TILE_SIZE + ivec2(x, y);
-			if (any(greaterThanEqual(pixel, params.screen_size))) {
-				continue;
-			}
-			uint packed_ratio = texelFetch(ratio_input, pixel, 0).r;
-			if (packed_ratio == RATIO_NOT_LIT) {
-				continue;
-			}
-			float depth = get_view_depth(texelFetch(depth_buffer, pixel, 0).r);
-			vec3 previous_position;
-			vec2 previous_position_pixel;
-			if (!reproject(get_view_position(pixel, depth, params.view_position_params), previous_position, previous_position_pixel)) {
-				continue;
-			}
-			ivec2 previous_pixel = ivec2(round(previous_position_pixel));
-			if (any(lessThan(previous_pixel, ivec2(0))) || any(greaterThanEqual(previous_pixel, params.screen_size))) {
-				continue;
-			}
-			uint previous_surface = texelFetch(surface_history, previous_pixel, 0).r;
-			if (previous_surface == 0 || abs(get_surface_depth(previous_surface) + previous_position.z) > 0.02 * abs(previous_position.z)) {
-				continue;
-			}
-
-			vec4 history = texelFetch(diffuse_history, previous_pixel, 0);
-			float history_average = ratio_luminance(history.rgb);
-			sum += unpack_ratio(packed_ratio);
-			history_sum += history.rgb;
-			variance_sum += max(history.a - history_average * history_average, 0.0);
-			previous_pixel_sum += previous_position_pixel;
-			count += 1.0;
-		}
+	for (uint i = 0; i < THREAD_COUNT; i++) {
+		history_sum += shared_history[i];
+		ratio_sum += shared_ratio[i];
+		previous_pixel_sum += shared_previous_pixel[i];
 	}
+	float count = ratio_sum.a;
 
 	float confidence = 1.0;
 	float variance = 0.0;
 	float quiet_frames = 0.0;
 	if (count > 0.0) {
-		vec3 difference = abs(sum - history_sum) / count;
-		variance = variance_sum / count;
+		vec3 difference = abs(ratio_sum.rgb - history_sum.rgb) / count;
+		variance = history_sum.a / count;
 		// Standard error of the average. The minimum value ignores small changes, which are hard to see,
 		// and accounts for noise shared by all pixels of a tile when there are many lights.
 		float standard_error = sqrt(variance / count) + 0.01;

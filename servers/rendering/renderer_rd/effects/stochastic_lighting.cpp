@@ -154,8 +154,8 @@ void StochasticLighting::_denoise(Ref<RenderSceneBuffersRD> p_render_buffers, Re
 
 		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, denoise_pipelines[DENOISE_MODE_TILES].get_rid());
 		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_params, u_depth, u_ratio, u_noisy_tiles, u_previous_tile_state, u_diffuse_history, u_surface_history, u_tile_state), 0);
-		// One thread for each tile.
-		RD::get_singleton()->compute_list_dispatch_threads(compute_list, Math::division_round_up((uint32_t)size.width, TILE_SIZE), Math::division_round_up((uint32_t)size.height, TILE_SIZE), 1);
+		// One workgroup for each tile.
+		RD::get_singleton()->compute_list_dispatch(compute_list, Math::division_round_up((uint32_t)size.width, TILE_SIZE), Math::division_round_up((uint32_t)size.height, TILE_SIZE), 1);
 	}
 
 	RD::get_singleton()->compute_list_end();
@@ -200,12 +200,12 @@ void StochasticLighting::_denoise(Ref<RenderSceneBuffersRD> p_render_buffers, Re
 		RD::Uniform u_specular_output(RD::UNIFORM_TYPE_IMAGE, 7, p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING, LAYER_SPECULAR, 0));
 
 		// Alternates between diagonal and axis-aligned samples.
-		constexpr uint32_t MAX_PASSES = 4;
-		static const Vector2i offsets[MAX_PASSES] = { Vector2i(1, 1), Vector2i(2, 0), Vector2i(3, 3), Vector2i(6, 0) };
+		constexpr uint32_t MAX_PASSES = 3;
+		static const Vector2i offsets[MAX_PASSES] = { Vector2i(1, 1), Vector2i(2, 0), Vector2i(3, 3) };
 		// How much noise is left after the previous passes.
-		static const float noise_scales[MAX_PASSES] = { 1.0, 0.5, 0.28, 0.16 };
+		static const float noise_scales[MAX_PASSES] = { 1.0, 0.5, 0.28 };
 
-		const uint32_t pass_count = MIN(1 + (uint32_t)p_settings.denoiser_quality, MAX_PASSES);
+		const uint32_t pass_count = MIN((uint32_t)p_settings.denoiser_quality, MAX_PASSES);
 		for (uint32_t i = 0; i < pass_count; i++) {
 			const bool last = i == pass_count - 1;
 
