@@ -192,6 +192,7 @@ private:
 	uint32_t area_light_count = 0;
 	uint32_t stochastic_omni_light_count = 0;
 	uint32_t stochastic_spot_light_count = 0;
+	uint32_t stochastic_projector_count = 0;
 	uint32_t ray_traced_shadow_count = 0;
 	LightData *omni_lights = nullptr;
 	LightData *spot_lights = nullptr;
@@ -880,6 +881,7 @@ public:
 	uint32_t get_first_stochastic_omni_light() const { return omni_light_count - stochastic_omni_light_count; }
 	uint32_t get_first_stochastic_spot_light() const { return spot_light_count - stochastic_spot_light_count; }
 	uint32_t get_stochastic_light_count() const { return stochastic_omni_light_count + stochastic_spot_light_count; }
+	uint32_t get_stochastic_projector_count() const { return stochastic_projector_count; }
 	uint32_t get_ray_traced_shadow_count() const { return ray_traced_shadow_count; }
 
 	/* REFLECTION PROBE */

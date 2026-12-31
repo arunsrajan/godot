@@ -1667,6 +1667,7 @@ void RenderForwardClustered::_process_stochastic_lighting(const RenderDataRD *p_
 	if (light_storage->get_ray_traced_shadow_count() > 0) {
 		settings.ray_traced_shadow_scene = _get_ray_traced_shadow_scene(rb, p_render_data->scene_data->cam_transform, settings.view_to_ray_traced_shadow_scene);
 	}
+	settings.use_projectors = light_storage->get_stochastic_projector_count() > 0;
 	settings.projector_atlas = RendererRD::TextureStorage::get_singleton()->decal_atlas_get_texture_srgb();
 	{
 		RSE::CanvasItemTextureFilter filter = RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST;

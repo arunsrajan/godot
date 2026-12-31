@@ -782,6 +782,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	spot_light_count = 0;
 	area_light_count = 0;
 	stochastic_omni_light_count = 0;
+	stochastic_projector_count = 0;
 	ray_traced_shadow_count = 0;
 	stochastic_spot_light_count = 0;
 	uint32_t directional_contact_shadows_count = 0;
@@ -1185,6 +1186,9 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		RID projector = light->projector;
 
 		if (projector.is_valid() && type != RSE::LIGHT_AREA) {
+			if (p_use_stochastic_lighting && _light_can_use_stochastic_lighting(light)) {
+				stochastic_projector_count++;
+			}
 			Rect2 rect = texture_storage->decal_atlas_get_texture_rect(projector);
 
 			if (type == RSE::LIGHT_SPOT) {

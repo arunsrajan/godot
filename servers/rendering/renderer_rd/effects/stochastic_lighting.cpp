@@ -41,14 +41,27 @@ StochasticLighting::StochasticLighting() {
 	{
 		Vector<String> modes;
 		modes.push_back("\n#define MODE_TILES\n"); // SAMPLE_MODE_TILES
-		modes.push_back("\n#define MODE_LIGHTING\n"); // SAMPLE_MODE_LIGHTING
-		modes.push_back("\n#define MODE_LIGHTING\n#define USE_DENOISER\n"); // SAMPLE_MODE_LIGHTING_DENOISER
-		modes.push_back("\n#define MODE_LIGHTING\n#define USE_RAY_TRACED_SHADOWS\n"); // SAMPLE_MODE_LIGHTING_RAY_TRACED
-		modes.push_back("\n#define MODE_LIGHTING\n#define USE_DENOISER\n#define USE_RAY_TRACED_SHADOWS\n"); // SAMPLE_MODE_LIGHTING_DENOISER_RAY_TRACED
+		for (int i = SAMPLE_MODE_LIGHTING; i < SAMPLE_MODE_MAX; i++) {
+			const int features = i - SAMPLE_MODE_LIGHTING;
+			String defines = "\n#define MODE_LIGHTING\n";
+			if (features & LIGHTING_FEATURE_DENOISER) {
+				defines += "#define USE_DENOISER\n";
+			}
+			if (features & LIGHTING_FEATURE_RAY_TRACED_SHADOWS) {
+				defines += "#define USE_RAY_TRACED_SHADOWS\n";
+			}
+			if (features & LIGHTING_FEATURE_PROJECTORS) {
+				defines += "#define USE_PROJECTORS\n";
+			}
+			modes.push_back(defines);
+		}
 		shader.initialize(modes);
 		if (!MeshStorage::get_singleton()->is_using_ray_tracing()) {
-			shader.set_variant_enabled(SAMPLE_MODE_LIGHTING_RAY_TRACED, false);
-			shader.set_variant_enabled(SAMPLE_MODE_LIGHTING_DENOISER_RAY_TRACED, false);
+			for (int i = SAMPLE_MODE_LIGHTING; i < SAMPLE_MODE_MAX; i++) {
+				if ((i - SAMPLE_MODE_LIGHTING) & LIGHTING_FEATURE_RAY_TRACED_SHADOWS) {
+					shader.set_variant_enabled(i, false);
+				}
+			}
 		}
 		shader_version = shader.version_create();
 		for (int i = 0; i < SAMPLE_MODE_MAX; i++) {
@@ -366,12 +379,10 @@ void StochasticLighting::process(Ref<RenderSceneBuffersRD> p_render_buffers, Ren
 
 	{
 		const bool use_ray_traced_shadows = p_settings.ray_traced_shadow_scene.is_valid();
-		SampleMode mode;
-		if (use_denoiser) {
-			mode = use_ray_traced_shadows ? SAMPLE_MODE_LIGHTING_DENOISER_RAY_TRACED : SAMPLE_MODE_LIGHTING_DENOISER;
-		} else {
-			mode = use_ray_traced_shadows ? SAMPLE_MODE_LIGHTING_RAY_TRACED : SAMPLE_MODE_LIGHTING;
-		}
+		int mode = SAMPLE_MODE_LIGHTING;
+		mode += use_denoiser ? LIGHTING_FEATURE_DENOISER : 0;
+		mode += use_ray_traced_shadows ? LIGHTING_FEATURE_RAY_TRACED_SHADOWS : 0;
+		mode += p_settings.use_projectors ? LIGHTING_FEATURE_PROJECTORS : 0;
 		RID shader_rid = shader.version_get_shader(shader_version, mode);
 
 		RD::Uniform u_normal_roughness(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, { nearest_sampler, p_settings.normal_roughness });
@@ -382,14 +393,16 @@ void StochasticLighting::process(Ref<RenderSceneBuffersRD> p_render_buffers, Ren
 		RD::Uniform u_diffuse(RD::UNIFORM_TYPE_IMAGE, 9, p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING, LAYER_DIFFUSE, 0));
 		RD::Uniform u_specular(RD::UNIFORM_TYPE_IMAGE, 10, p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING, LAYER_SPECULAR, 0));
 
-		RD::Uniform u_projector_atlas(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, { p_settings.projector_sampler, p_settings.projector_atlas });
-
-		LocalVector<RD::Uniform> uniforms = { u_params, u_depth, u_omni_lights, u_spot_lights, u_normal_roughness, u_tiles, u_visible_lights, u_shadow_atlas_compare, u_shadow_atlas, u_diffuse, u_specular, u_projector_atlas };
+		LocalVector<RD::Uniform> uniforms = { u_params, u_depth, u_omni_lights, u_spot_lights, u_normal_roughness, u_tiles, u_visible_lights, u_shadow_atlas_compare, u_shadow_atlas, u_diffuse, u_specular };
 		if (use_denoiser) {
 			RD::Uniform u_ratio(RD::UNIFORM_TYPE_IMAGE, 11, p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_RATIO));
 			RD::Uniform u_noisy_tiles(RD::UNIFORM_TYPE_IMAGE, 12, p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_NOISY_TILES));
 			uniforms.push_back(u_ratio);
 			uniforms.push_back(u_noisy_tiles);
+		}
+		if (p_settings.use_projectors) {
+			RD::Uniform u_projector_atlas(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, { p_settings.projector_sampler, p_settings.projector_atlas });
+			uniforms.push_back(u_projector_atlas);
 		}
 		if (use_ray_traced_shadows) {
 			RD::Uniform u_scene(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 13, p_settings.ray_traced_shadow_scene);

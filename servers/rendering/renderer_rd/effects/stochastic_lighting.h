@@ -122,6 +122,7 @@ public:
 		RID projector_atlas;
 		RID projector_sampler;
 		bool projector_mipmaps = false;
+		bool use_projectors = false; // Whether any light has a projector. It's faster if there is none.
 
 		// Must be set if any light uses ray traced shadows.
 		RID ray_traced_shadow_scene;
@@ -178,11 +179,14 @@ private:
 
 	enum SampleMode {
 		SAMPLE_MODE_TILES,
-		SAMPLE_MODE_LIGHTING,
-		SAMPLE_MODE_LIGHTING_DENOISER,
-		SAMPLE_MODE_LIGHTING_RAY_TRACED,
-		SAMPLE_MODE_LIGHTING_DENOISER_RAY_TRACED,
-		SAMPLE_MODE_MAX,
+		SAMPLE_MODE_LIGHTING, // Followed by all combinations of the features below.
+		SAMPLE_MODE_MAX = SAMPLE_MODE_LIGHTING + 8,
+	};
+
+	enum LightingFeature {
+		LIGHTING_FEATURE_DENOISER = 1,
+		LIGHTING_FEATURE_RAY_TRACED_SHADOWS = 2,
+		LIGHTING_FEATURE_PROJECTORS = 4,
 	};
 
 	enum DenoiseMode {
