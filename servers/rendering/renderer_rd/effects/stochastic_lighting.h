@@ -119,6 +119,10 @@ public:
 		bool filter_shadows = true;
 		bool screen_space_shadows = false;
 
+		RID projector_atlas;
+		RID projector_sampler;
+		bool projector_mipmaps = false;
+
 		// Must be set if any light uses ray traced shadows.
 		RID ray_traced_shadow_scene;
 		Transform3D view_to_ray_traced_shadow_scene;
@@ -144,6 +148,7 @@ private:
 		FLAG_VISIBLE_LIGHTS_VALID = 1 << 2,
 		FLAG_FILTER_SHADOWS = 1 << 3,
 		FLAG_SCREEN_SPACE_SHADOWS = 1 << 4,
+		FLAG_PROJECTOR_MIPMAPS = 1 << 5,
 	};
 
 	// Must match the shader.
@@ -168,7 +173,7 @@ private:
 		float shadow_atlas_pixel_size[2];
 		uint32_t pad[2];
 
-		float view_to_ray_traced_shadow_scene[12]; // Rows of the matrix.
+		float view_to_ray_traced_shadow_scene[12];
 	};
 
 	enum SampleMode {

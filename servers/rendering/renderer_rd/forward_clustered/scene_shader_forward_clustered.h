@@ -131,6 +131,7 @@ public:
 				uint32_t use_lightmap_specular : 1;
 				uint32_t material_feedback : 1;
 				uint32_t use_stochastic_lighting : 1;
+				uint32_t use_ray_traced_shadows : 1;
 			};
 		};
 
@@ -272,7 +273,6 @@ public:
 		bool uses_world_coordinates = false;
 		bool uses_screen_texture_mipmaps = false;
 		bool uses_z_clip_scale = false;
-		bool supports_stochastic_lighting = false;
 		RSE::CullMode cull_mode = RSE::CULL_MODE_DISABLED;
 
 		bool stencil_enabled = false;

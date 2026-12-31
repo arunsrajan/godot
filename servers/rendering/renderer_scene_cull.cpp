@@ -3336,16 +3336,14 @@ void RendererSceneCull::_scene_particles_set_view_axis(RID p_particles, const Ve
 	RSG::particles_storage->particles_set_view_axis(p_particles, p_axis, p_up_axis);
 }
 
-void RendererSceneCull::_setup_ray_traced_shadows(const RendererSceneRender::CameraData *p_camera_data, const Ref<RenderSceneBuffers> &p_render_buffers, RID p_environment, uint32_t p_visible_layers, Scenario *p_scenario) {
-	const bool using_volumetric_fog = scene_render->is_environment(p_environment) && scene_render->environment_get_volumetric_fog_enabled(p_environment);
-
+void RendererSceneCull::_setup_ray_traced_shadows(const RendererSceneRender::CameraData *p_camera_data, const Ref<RenderSceneBuffers> &p_render_buffers, uint32_t p_visible_layers, Scenario *p_scenario) {
 	// Assume that all lights that support it can use ray traced shadows, and find the area that they affect.
 	AABB lights_aabb;
 	uint32_t light_count = 0;
 	for (uint64_t i = 0; i < scene_cull_result.lights.size(); i++) {
 		Instance *light_instance = scene_cull_result.lights[i];
 		InstanceLightData *light = static_cast<InstanceLightData *>(light_instance->base_data);
-		if (!RSG::light_storage->light_instance_can_use_ray_traced_shadow(light->instance, using_volumetric_fog)) {
+		if (!RSG::light_storage->light_instance_can_use_ray_traced_shadow(light->instance)) {
 			continue;
 		}
 
@@ -3615,7 +3613,7 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 
 		// Positional Shadows
 		if (p_reflection_probe.is_null() && scene_render->setup_ray_traced_shadows(p_render_buffers, p_camera_data, p_shadow_atlas)) {
-			_setup_ray_traced_shadows(p_camera_data, p_render_buffers, p_environment, p_visible_layers, scenario);
+			_setup_ray_traced_shadows(p_camera_data, p_render_buffers, p_visible_layers, scenario);
 		}
 
 		for (uint32_t i = 0; i < (uint32_t)scene_cull_result.lights.size(); i++) {

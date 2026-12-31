@@ -356,7 +356,7 @@ public:
 	/* RAY TRACED SHADOWS */
 
 	enum RayTracedShadowFlags {
-		RAY_TRACED_SHADOW_FLAG_NEEDS_SHADOW_MAP = 1 << 0, // Rays can't hit the geometry, or its material can't use ray traced shadows.
+		RAY_TRACED_SHADOW_FLAG_NEEDS_SHADOW_MAP = 1 << 0, // Rays can't hit at least one of the surfaces that cast shadows.
 		RAY_TRACED_SHADOW_FLAG_CASTER = 1 << 1, // Has at least one surface that rays can hit.
 	};
 

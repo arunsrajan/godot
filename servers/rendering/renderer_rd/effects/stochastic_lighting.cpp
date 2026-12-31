@@ -323,16 +323,11 @@ void StochasticLighting::process(Ref<RenderSceneBuffersRD> p_render_buffers, Ren
 		ubo.flags |= p_settings.debug_samples ? FLAG_DEBUG_SAMPLES : 0;
 		ubo.flags |= r_state.visible_lights_valid ? FLAG_VISIBLE_LIGHTS_VALID : 0;
 		ubo.flags |= p_settings.filter_shadows ? FLAG_FILTER_SHADOWS : 0;
+		ubo.flags |= p_settings.projector_mipmaps ? FLAG_PROJECTOR_MIPMAPS : 0;
 		ubo.flags |= p_settings.screen_space_shadows ? FLAG_SCREEN_SPACE_SHADOWS : 0;
 		ubo.shadow_atlas_pixel_size[0] = 1.0 / MAX(p_settings.shadow_atlas_size.width, 1);
 		ubo.shadow_atlas_pixel_size[1] = 1.0 / MAX(p_settings.shadow_atlas_size.height, 1);
-		const Transform3D &ray_transform = p_settings.view_to_ray_traced_shadow_scene;
-		for (int i = 0; i < 3; i++) {
-			for (int j = 0; j < 3; j++) {
-				ubo.view_to_ray_traced_shadow_scene[i * 4 + j] = ray_transform.basis.rows[i][j];
-			}
-			ubo.view_to_ray_traced_shadow_scene[i * 4 + 3] = ray_transform.origin[i];
-		}
+		MaterialStorage::store_transform_transposed_3x4(p_settings.view_to_ray_traced_shadow_scene, ubo.view_to_ray_traced_shadow_scene);
 		RD::get_singleton()->buffer_update(uniform_buffer, 0, sizeof(UBO), &ubo);
 	}
 
@@ -387,7 +382,9 @@ void StochasticLighting::process(Ref<RenderSceneBuffersRD> p_render_buffers, Ren
 		RD::Uniform u_diffuse(RD::UNIFORM_TYPE_IMAGE, 9, p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING, LAYER_DIFFUSE, 0));
 		RD::Uniform u_specular(RD::UNIFORM_TYPE_IMAGE, 10, p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING, LAYER_SPECULAR, 0));
 
-		LocalVector<RD::Uniform> uniforms = { u_params, u_depth, u_omni_lights, u_spot_lights, u_normal_roughness, u_tiles, u_visible_lights, u_shadow_atlas_compare, u_shadow_atlas, u_diffuse, u_specular };
+		RD::Uniform u_projector_atlas(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, { p_settings.projector_sampler, p_settings.projector_atlas });
+
+		LocalVector<RD::Uniform> uniforms = { u_params, u_depth, u_omni_lights, u_spot_lights, u_normal_roughness, u_tiles, u_visible_lights, u_shadow_atlas_compare, u_shadow_atlas, u_diffuse, u_specular, u_projector_atlas };
 		if (use_denoiser) {
 			RD::Uniform u_ratio(RD::UNIFORM_TYPE_IMAGE, 11, p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_RATIO));
 			RD::Uniform u_noisy_tiles(RD::UNIFORM_TYPE_IMAGE, 12, p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_NOISY_TILES));

@@ -333,6 +333,11 @@ private:
 			float volumetric_fog_inv_length;
 			float volumetric_fog_detail_spread;
 			uint32_t volumetric_fog_pad;
+
+			float view_to_ray_traced_shadow_scene[12];
+
+			float pixel_size_params[2];
+			uint32_t pad3[2];
 		};
 
 		struct PushConstantUbershader {
@@ -771,6 +776,7 @@ private:
 	RendererRD::FSR2Effect *fsr2_effect = nullptr;
 	RendererRD::SSEffects *ss_effects = nullptr;
 	RendererRD::StochasticLighting *stochastic_lighting = nullptr;
+	RendererRD::RayTracedShadowScene *empty_ray_traced_shadow_scene = nullptr; // Only if ray tracing is used.
 
 #ifdef METAL_MFXTEMPORAL_ENABLED
 	RendererRD::MFXTemporalEffect *mfx_temporal_effect = nullptr;
@@ -806,6 +812,8 @@ private:
 	void _copy_framebuffer_to_ss_effects(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_ssil, bool p_use_ssr);
 	void _pre_opaque_render(RenderDataRD *p_render_data, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_sscs, bool p_use_gi, bool p_use_stochastic_lighting, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices);
 	bool _can_use_stochastic_lighting(uint32_t p_view_count, RSE::ViewportMSAA p_msaa) const;
+	// Acceleration structure to use while rendering to the given buffers. It's empty if nothing uses ray traced shadows.
+	RID _get_ray_traced_shadow_scene(const Ref<RenderSceneBuffersRD> &p_render_buffers, const Transform3D &p_camera_transform, Transform3D &r_view_to_scene) const;
 	void _process_stochastic_lighting(const RenderDataRD *p_render_data, RID p_normal_roughness);
 	void _process_sss(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection &p_camera);
 

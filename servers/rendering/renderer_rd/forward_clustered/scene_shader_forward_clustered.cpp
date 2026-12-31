@@ -209,12 +209,6 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	uses_tangent |= uses_normal_map;
 	uses_tangent |= uses_bent_normal_map;
 
-	// Must match the condition to define `STOCHASTIC_LIGHTING_SUPPORTED` in the shader. Materials without shadows don't matter.
-	supports_stochastic_lighting = !gen_code.code.has("light");
-	for (const char *define : { "USE_VERTEX_LIGHTING", "LIGHT_BACKLIGHT_USED", "ENABLE_TRANSMITTANCE", "LIGHT_RIM_USED", "LIGHT_CLEARCOAT_USED", "LIGHT_ANISOTROPY_USED", "DIFFUSE_LAMBERT_WRAP", "DIFFUSE_TOON", "SPECULAR_TOON", "USE_SHADOW_TO_OPACITY" }) {
-		supports_stochastic_lighting = supports_stochastic_lighting && !gen_code.defines.has(String("#define ") + define + "\n");
-	}
-
 	stencil_enabled = stencil_referencei != -1;
 	stencil_flags = stencil_readi | stencil_writei | stencil_write_depth_faili;
 	stencil_compare = StencilCompare(stencil_comparei);

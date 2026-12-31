@@ -33,6 +33,7 @@
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
 #include "servers/rendering/renderer_rd/renderer_scene_render_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
 #include "servers/rendering/rendering_server_default.h"
 
@@ -305,6 +306,9 @@ ALBEDO = vec3(1.0);
 		defines += "\n#define MAX_SKY_LOD " + itos(p_roughness_layers - 1) + ".0\n";
 		if (p_is_using_radiance_octmap_array) {
 			defines += "\n#define USE_RADIANCE_OCTMAP_ARRAY \n";
+		}
+		if (MeshStorage::get_singleton()->is_using_ray_tracing()) {
+			defines += "\n#define USE_RAY_TRACED_SHADOWS\n";
 		}
 		Vector<ShaderRD::VariantDefine> volumetric_fog_modes;
 		int shader_group = 0;
@@ -794,7 +798,8 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 		RD::get_singleton()->compute_list_end();
 	}
 
-	bool gi_dependent_sets_valid = fog->sync_gi_dependent_sets_validity();
+	bool gi_dependent_sets_valid = fog->sync_gi_dependent_sets_validity(fog->ray_traced_shadow_scene != p_settings.ray_traced_shadow_scene);
+	fog->ray_traced_shadow_scene = p_settings.ray_traced_shadow_scene;
 	if (!gi_dependent_sets_valid) {
 		//re create uniform set if needed
 		Vector<RD::Uniform> uniforms;
@@ -975,6 +980,14 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 			uniforms.push_back(u);
 		}
 
+		if (p_settings.ray_traced_shadow_scene.is_valid()) {
+			RD::Uniform u;
+			u.uniform_type = RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE;
+			u.binding = 22;
+			u.append_id(p_settings.ray_traced_shadow_scene);
+			uniforms.push_back(u);
+		}
+
 		// Setup the fog/density uniforms.
 		RID density_shader = volumetric_fog.process_shader.version_get_shader(volumetric_fog.process_shader_version, _get_fog_process_variant(VolumetricFogShader::VOLUMETRIC_FOG_PROCESS_SHADER_DENSITY));
 		for (int i = 0; i < 2; i++) {
@@ -1116,6 +1129,7 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 	params.cam_rotation[9] = p_cam_transform.basis[1][2];
 	params.cam_rotation[10] = p_cam_transform.basis[2][2];
 	params.cam_rotation[11] = 0;
+	RendererRD::MaterialStorage::store_transform_transposed_3x4(p_settings.view_to_ray_traced_shadow_scene, params.view_to_ray_traced_shadow_scene);
 	params.filter_axis = 0;
 	params.max_voxel_gi_instances = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_gi_inject(p_settings.env) > 0.001 ? p_voxel_gi_count : 0;
 	params.temporal_frame = RSG::rasterizer->get_frame_number() % VolumetricFog::MAX_TEMPORAL_FRAMES;

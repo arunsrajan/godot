@@ -735,6 +735,16 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 	// Each count is limited by the maximum number of clustered elements, so it fits in 16 bits.
 	scene_state.ubo.first_stochastic_lights = light_storage->get_first_stochastic_omni_light() | (light_storage->get_first_stochastic_spot_light() << 16);
 
+	{
+		Transform3D view_to_scene;
+		_get_ray_traced_shadow_scene(rd, p_render_data->scene_data->cam_transform, view_to_scene);
+		RendererRD::MaterialStorage::store_transform_transposed_3x4(view_to_scene, scene_state.ubo.view_to_ray_traced_shadow_scene);
+
+		const float pixel_size = 2.0 / (Math::abs(p_render_data->scene_data->cam_projection.columns[0][0]) * MAX(p_screen_size.width, 1));
+		scene_state.ubo.pixel_size_params[0] = p_render_data->scene_data->cam_orthogonal ? pixel_size : 0.0;
+		scene_state.ubo.pixel_size_params[1] = p_render_data->scene_data->cam_orthogonal ? 0.0 : pixel_size;
+	}
+
 	scene_state.ubo.gi_upscale_for_msaa = false;
 	scene_state.ubo.volumetric_fog_enabled = false;
 
@@ -1410,6 +1420,8 @@ void RenderForwardClustered::_update_volumetric_fog(Ref<RenderSceneBuffersRD> p_
 		settings.directional_shadow_depth = RendererRD::LightStorage::get_singleton()->directional_shadow_get_texture();
 		settings.directional_light_buffer = RendererRD::LightStorage::get_singleton()->get_directional_light_buffer();
 
+		settings.ray_traced_shadow_scene = _get_ray_traced_shadow_scene(p_render_buffers, p_cam_transform, settings.view_to_ray_traced_shadow_scene);
+
 		settings.vfog = fog;
 		settings.cluster_builder = rb_data->cluster_builder;
 		settings.rbgi = rbgi;
@@ -1592,6 +1604,19 @@ bool RenderForwardClustered::_can_use_stochastic_lighting(uint32_t p_view_count,
 	return true;
 }
 
+RID RenderForwardClustered::_get_ray_traced_shadow_scene(const Ref<RenderSceneBuffersRD> &p_render_buffers, const Transform3D &p_camera_transform, Transform3D &r_view_to_scene) const {
+	r_view_to_scene = p_camera_transform;
+	if (RendererRD::LightStorage::get_singleton()->get_ray_traced_shadow_count() > 0 && p_render_buffers.is_valid() && p_render_buffers->has_custom_data(RB_SCOPE_FORWARD_CLUSTERED)) {
+		Ref<RenderBufferDataForwardClustered> rb_data = p_render_buffers->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
+		RID scene = rb_data->ray_traced_shadow_scene.get_acceleration_structure();
+		if (scene.is_valid()) {
+			r_view_to_scene.origin -= rb_data->ray_traced_shadow_scene.get_origin();
+			return scene;
+		}
+	}
+	return empty_ray_traced_shadow_scene ? empty_ray_traced_shadow_scene->get_acceleration_structure() : RID();
+}
+
 void RenderForwardClustered::_process_stochastic_lighting(const RenderDataRD *p_render_data, RID p_normal_roughness) {
 	ERR_FAIL_NULL(stochastic_lighting);
 	ERR_FAIL_NULL(current_cluster_builder);
@@ -1640,10 +1665,32 @@ void RenderForwardClustered::_process_stochastic_lighting(const RenderDataRD *p_
 	settings.shadow_sampler = shadow_sampler;
 	settings.filter_shadows = soft_shadow_samples_get() > 0;
 	if (light_storage->get_ray_traced_shadow_count() > 0) {
-		const RendererRD::RayTracedShadowScene &ray_traced_shadow_scene = rb_data->ray_traced_shadow_scene;
-		settings.ray_traced_shadow_scene = ray_traced_shadow_scene.get_acceleration_structure();
-		settings.view_to_ray_traced_shadow_scene = p_render_data->scene_data->cam_transform;
-		settings.view_to_ray_traced_shadow_scene.origin -= ray_traced_shadow_scene.get_origin();
+		settings.ray_traced_shadow_scene = _get_ray_traced_shadow_scene(rb, p_render_data->scene_data->cam_transform, settings.view_to_ray_traced_shadow_scene);
+	}
+	settings.projector_atlas = RendererRD::TextureStorage::get_singleton()->decal_atlas_get_texture_srgb();
+	{
+		RSE::CanvasItemTextureFilter filter = RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST;
+		switch (light_projectors_get_filter()) {
+			case RSE::LIGHT_PROJECTOR_FILTER_NEAREST:
+				break;
+			case RSE::LIGHT_PROJECTOR_FILTER_LINEAR:
+				filter = RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR;
+				break;
+			case RSE::LIGHT_PROJECTOR_FILTER_NEAREST_MIPMAPS:
+				filter = RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST_WITH_MIPMAPS;
+				break;
+			case RSE::LIGHT_PROJECTOR_FILTER_LINEAR_MIPMAPS:
+				filter = RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS;
+				break;
+			case RSE::LIGHT_PROJECTOR_FILTER_NEAREST_MIPMAPS_ANISOTROPIC:
+				filter = RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST_WITH_MIPMAPS_ANISOTROPIC;
+				break;
+			case RSE::LIGHT_PROJECTOR_FILTER_LINEAR_MIPMAPS_ANISOTROPIC:
+				filter = RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS_ANISOTROPIC;
+				break;
+		}
+		settings.projector_sampler = RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(filter, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+		settings.projector_mipmaps = filter != RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST && filter != RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR;
 	}
 	settings.screen_space_shadows = GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lighting/screen_space_shadows");
 	settings.sample_count = GLOBAL_GET_CACHED(uint32_t, "rendering/lights_and_shadows/stochastic_lighting/samples_per_pixel");
@@ -2380,6 +2427,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 		base_specialization.cluster_has_area_light = current_cluster_builder->get_cluster_count_by_type(ClusterBuilderRD::ELEMENT_TYPE_AREA_LIGHT) != 0;
 	}
 	base_specialization.use_stochastic_lighting = using_stochastic_lighting && light_storage->get_stochastic_light_count() > 0;
+	base_specialization.use_ray_traced_shadows = light_storage->get_ray_traced_shadow_count() > 0;
 
 	RENDER_TIMESTAMP("Render Opaque Pass");
 
@@ -3997,6 +4045,14 @@ RID RenderForwardClustered::_setup_render_pass_uniform_set(RenderListType p_rend
 		u.append_id(texture);
 		uniforms.push_back(u);
 	}
+	if (empty_ray_traced_shadow_scene) {
+		RD::Uniform u;
+		u.binding = 40;
+		u.uniform_type = RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE;
+		Transform3D view_to_scene;
+		u.append_id(_get_ray_traced_shadow_scene(rb, Transform3D(), view_to_scene));
+		uniforms.push_back(u);
+	}
 #ifdef MODULE_TEXTURE_STREAMING_ENABLED
 	{
 		RD::Uniform u;
@@ -5116,9 +5172,6 @@ uint32_t RenderForwardClustered::geometry_instance_get_ray_traced_shadow_flags(R
 		can_trace = mesh_storage->multimesh_can_get_transforms(ginstance->data->base);
 	}
 
-	// These are rendered in the transparent pass while fading.
-	const bool is_faded = ginstance->force_alpha * ginstance->parent_fade_alpha < FADE_ALPHA_PASS_THRESHOLD || ginstance->fade_near || ginstance->fade_far;
-
 	uint32_t flags = 0;
 	for (const GeometryInstanceSurfaceDataCache *surf = ginstance->surface_caches; surf; surf = surf->next) {
 		if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW) {
@@ -5127,9 +5180,6 @@ uint32_t RenderForwardClustered::geometry_instance_get_ray_traced_shadow_flags(R
 			} else {
 				flags |= RAY_TRACED_SHADOW_FLAG_NEEDS_SHADOW_MAP;
 			}
-		}
-		if (!surf->shader->unshaded && (is_faded || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA) || !surf->shader->supports_stochastic_lighting)) {
-			flags |= RAY_TRACED_SHADOW_FLAG_NEEDS_SHADOW_MAP;
 		}
 	}
 	return flags;
@@ -5512,6 +5562,13 @@ RenderForwardClustered::RenderForwardClustered() {
 		}
 #endif
 
+		if (RendererRD::MeshStorage::get_singleton()->is_using_ray_tracing()) {
+			defines += "\n#define USE_RAY_TRACED_SHADOWS\n";
+			empty_ray_traced_shadow_scene = memnew(RendererRD::RayTracedShadowScene);
+			empty_ray_traced_shadow_scene->begin(Vector3());
+			empty_ray_traced_shadow_scene->end(0);
+		}
+
 		scene_shader.init(defines);
 	}
 
@@ -5612,6 +5669,11 @@ RenderForwardClustered::RenderForwardClustered() {
 }
 
 RenderForwardClustered::~RenderForwardClustered() {
+	if (empty_ray_traced_shadow_scene != nullptr) {
+		memdelete(empty_ray_traced_shadow_scene);
+		empty_ray_traced_shadow_scene = nullptr;
+	}
+
 	if (stochastic_lighting != nullptr) {
 		memdelete(stochastic_lighting);
 		stochastic_lighting = nullptr;

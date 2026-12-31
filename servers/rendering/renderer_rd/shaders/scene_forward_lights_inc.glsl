@@ -451,6 +451,78 @@ half sample_directional_soft_shadow(texture2D shadow, vec3 pssm_coord, vec2 tex_
 	}
 }
 
+#if defined(USE_RAY_TRACED_SHADOWS) && !defined(USING_MOBILE_RENDERER)
+#define RAY_TRACED_SHADOWS_USED
+
+#include "ray_traced_shadow_inc.glsl"
+
+half get_ray_traced_shadow(LightData light, vec3 vertex, vec3 normal, float light_size, float taa_frame_count) {
+#if !defined(LIGHT_CODE_USED) && !defined(LIGHT_BACKLIGHT_USED) && !defined(LIGHT_RIM_USED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(DIFFUSE_LAMBERT_WRAP) && !defined(DIFFUSE_TOON) && !defined(USE_SHADOW_TO_OPACITY)
+	if (dot(normal, normalize(light.position - vertex)) + light_size <= 0.0) {
+		return half(1.0); // Not lit, so the shadow doesn't matter.
+	}
+#endif
+
+	// Avoid self-shadowing, see `get_ray_traced_shadow()` in `stochastic_lighting.glsl`.
+	float pixel_size = implementation_data.pixel_size_params.x - implementation_data.pixel_size_params.y * vertex.z;
+	vec3 origin = vertex + normal * (pixel_size * 1.5 + 0.0005);
+	vec3 ray = light.position - origin;
+	float ray_length = max(length(ray), 1e-6);
+	float ray_end = get_shadow_ray_end(ray_length, light.inv_radius);
+	bool reverse_cull = light.ray_traced_shadow > 1.5;
+	vec3 scene_origin = vec4(origin, 1.0) * implementation_data.view_to_ray_traced_shadow_scene;
+
+	float shadow;
+	if (sc_use_light_soft_shadows() && light.soft_shadow_size > 0.0) {
+		mat2x3 disk = get_shadow_ray_disk(ray / ray_length) * light.soft_shadow_size;
+		float r = quick_hash(gl_FragCoord.xy + vec2(taa_frame_count * 5.588238)) * 2.0 * M_PI;
+		mat2 disk_rotation = mat2(vec2(cos(r), -sin(r)), vec2(sin(r), cos(r)));
+
+		float hits = 0.0;
+		SPEC_CONSTANT_LOOP_ANNOTATION
+		for (uint i = 0; i < sc_penumbra_shadow_samples(); i++) {
+			vec3 sample_ray = ray + disk * (disk_rotation * scene_data_block.data.penumbra_shadow_kernel[i].xy);
+			sample_ray = vec4(sample_ray, 0.0) * implementation_data.view_to_ray_traced_shadow_scene;
+			hits += trace_shadow_ray(scene_origin, sample_ray, ray_end, reverse_cull) ? 1.0 : 0.0;
+		}
+		shadow = 1.0 - hits / float(sc_penumbra_shadow_samples());
+	} else {
+		ray = vec4(ray, 0.0) * implementation_data.view_to_ray_traced_shadow_scene;
+		shadow = trace_shadow_ray(scene_origin, ray, ray_end, reverse_cull) ? 0.0 : 1.0;
+	}
+	return half(mix(1.0, shadow, light.shadow_opacity));
+}
+
+#ifdef LIGHT_TRANSMITTANCE_USED
+// Distance that light travels inside of the object.
+half get_ray_traced_transmittance_depth(LightData light, vec3 vertex, vec3 normal) {
+	// Shrink the model a bit to avoid artifacts, like when using a shadow map.
+	vec3 origin = vertex - normal * light.transmittance_bias;
+	vec3 ray = light.position - origin;
+	float ray_length = max(length(ray), 1e-6);
+	origin = vec4(origin, 1.0) * implementation_data.view_to_ray_traced_shadow_scene;
+	ray = vec4(ray, 0.0) * implementation_data.view_to_ray_traced_shadow_scene;
+	return half(trace_shadow_caster_distance(origin, ray, get_shadow_ray_end(ray_length, light.inv_radius), light.ray_traced_shadow > 1.5) * ray_length);
+}
+#endif // LIGHT_TRANSMITTANCE_USED
+
+#endif // RAY_TRACED_SHADOWS_USED
+
+// Always false for lights that use a shadow map.
+bool is_shadow_ray_traced(LightData light) {
+#if !defined(RAY_TRACED_SHADOWS_USED)
+	return false;
+#else
+#ifdef STOCHASTIC_LIGHTING_SUPPORTED
+	// All lights that can use ray traced shadows are handled by stochastic lighting.
+	if (sc_use_stochastic_lighting()) {
+		return false;
+	}
+#endif
+	return sc_use_ray_traced_shadows() && light.ray_traced_shadow > 0.0;
+#endif
+}
+
 #endif // SHADOWS_DISABLED
 
 half get_omni_attenuation(float distance, float inv_range, float decay) {
@@ -498,7 +570,12 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 	// Omni light shadow.
-	if (omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
+#ifdef RAY_TRACED_SHADOWS_USED
+	if (is_shadow_ray_traced(omni_lights.data[idx]) && omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
+		shadow = get_ray_traced_shadow(omni_lights.data[idx], vertex, vec3(normal), size, taa_frame_count);
+	}
+#endif
+	if (!is_shadow_ray_traced(omni_lights.data[idx]) && omni_attenuation > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
 		// there is a shadowmap
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;
 		vec4 base_uv_rect = omni_lights.data[idx].atlas_rect;
@@ -633,7 +710,12 @@ void light_process_omni(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half transmittance_z = transmittance_depth; //no transmittance by default
 	transmittance_color.a *= omni_attenuation;
 #ifndef SHADOWS_DISABLED
-	if (omni_lights.data[idx].shadow_opacity > 0.001) {
+#ifdef RAY_TRACED_SHADOWS_USED
+	if (is_shadow_ray_traced(omni_lights.data[idx]) && transmittance_color.a > HALF_FLT_MIN && omni_lights.data[idx].shadow_opacity > 0.001) {
+		transmittance_z = get_ray_traced_transmittance_depth(omni_lights.data[idx], vertex, vec3(normal));
+	}
+#endif
+	if (!is_shadow_ray_traced(omni_lights.data[idx]) && omni_lights.data[idx].shadow_opacity > 0.001) {
 		// Redo shadowmapping, but shrink the model a bit to avoid artifacts.
 		vec2 texel_size = scene_data_block.data.shadow_atlas_pixel_size;
 		vec4 uv_rect = omni_lights.data[idx].atlas_rect;
@@ -808,7 +890,12 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half shadow = half(1.0);
 #ifndef SHADOWS_DISABLED
 	// Spot light shadow.
-	if (spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
+#ifdef RAY_TRACED_SHADOWS_USED
+	if (is_shadow_ray_traced(spot_lights.data[idx]) && spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
+		shadow = get_ray_traced_shadow(spot_lights.data[idx], vertex, vec3(normal), size, taa_frame_count);
+	}
+#endif
+	if (!is_shadow_ray_traced(spot_lights.data[idx]) && spot_attenuation > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
 		vec3 normal_bias = vec3(normal) * light_length * spot_lights.data[idx].shadow_normal_bias * (1.0 - abs(dot(normal, light_rel_vec_norm)));
 
 		//there is a shadowmap
@@ -887,7 +974,12 @@ void light_process_spot(uint idx, vec3 vertex, hvec3 eye_vec, hvec3 normal, vec3
 	half transmittance_z = transmittance_depth;
 	transmittance_color.a *= spot_attenuation;
 #ifndef SHADOWS_DISABLED
-	if (spot_lights.data[idx].shadow_opacity > 0.001) {
+#ifdef RAY_TRACED_SHADOWS_USED
+	if (is_shadow_ray_traced(spot_lights.data[idx]) && transmittance_color.a > HALF_FLT_MIN && spot_lights.data[idx].shadow_opacity > 0.001) {
+		transmittance_z = get_ray_traced_transmittance_depth(spot_lights.data[idx], vertex, vec3(normal));
+	}
+#endif
+	if (!is_shadow_ray_traced(spot_lights.data[idx]) && spot_lights.data[idx].shadow_opacity > 0.001) {
 		vec4 splane = (spot_lights.data[idx].shadow_matrix * vec4(vertex - vec3(normal) * spot_lights.data[idx].transmittance_bias, 1.0));
 		splane /= splane.w;
 

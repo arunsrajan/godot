@@ -187,6 +187,8 @@ private:
 			float cam_rotation[12];
 			float to_prev_view[16];
 			float radiance_inverse_xform[12];
+
+			float view_to_ray_traced_shadow_scene[12];
 		};
 
 		VolumetricFogProcessShaderRD process_shader;
@@ -320,6 +322,8 @@ public:
 
 		RID fog_uniform_set;
 
+		RID ray_traced_shadow_scene; // Used by the sets below.
+
 		struct {
 			// These relate to the light_density_map above and get indexed similarly.
 			RID process_uniform_set_density[2];
@@ -362,6 +366,8 @@ public:
 		RID area_light_atlas;
 		RID directional_shadow_depth;
 		RID directional_light_buffer;
+		RID ray_traced_shadow_scene; // Only if ray tracing is used by any part of the renderer.
+		Transform3D view_to_ray_traced_shadow_scene;
 
 		// Objects related to our render buffer
 		Ref<VolumetricFog> vfog;

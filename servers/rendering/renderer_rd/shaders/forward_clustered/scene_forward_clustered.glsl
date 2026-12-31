@@ -1,8 +1,12 @@
 #[vertex]
 
-#version 450
+#version 460
 
 #VERSION_DEFINES
+
+#ifdef USE_RAY_TRACED_SHADOWS
+#extension GL_EXT_ray_query : enable
+#endif
 
 /* Include half precision types. */
 #include "../half_inc.glsl"
@@ -861,9 +865,13 @@ void main() {
 
 #[fragment]
 
-#version 450
+#version 460
 
 #VERSION_DEFINES
+
+#ifdef USE_RAY_TRACED_SHADOWS
+#extension GL_EXT_ray_query : enable
+#endif
 
 #define SHADER_IS_SRGB false
 #define SHADER_SPACE_FAR 0.0
@@ -1046,6 +1054,12 @@ layout(location = 2) out vec2 motion_vector;
 #define SPECULAR_SCHLICK_GGX
 #endif
 
+// Stochastic lighting stores light without the material color, so it can only be used by materials
+// whose response to light doesn't depend on anything else. Others shade every light.
+#if !defined(USE_VERTEX_LIGHTING) && !defined(LIGHT_CODE_USED) && !defined(LIGHT_BACKLIGHT_USED) && !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(LIGHT_ANISOTROPY_USED) && !defined(DIFFUSE_LAMBERT_WRAP) && !defined(DIFFUSE_TOON) && !defined(SPECULAR_TOON) && !defined(USE_SHADOW_TO_OPACITY) && !defined(SHADOWS_DISABLED) && !defined(USE_MULTIVIEW)
+#define STOCHASTIC_LIGHTING_SUPPORTED
+#endif
+
 #include "../scene_forward_gi_inc.glsl"
 #include "../scene_forward_lights_inc.glsl"
 
@@ -1143,11 +1157,7 @@ uint cluster_get_range_clip_mask(uint i, uint z_min, uint z_max) {
 	return bitfieldInsert(uint(0), uint(0xFFFFFFFF), local_min, mask_width);
 }
 
-// Stochastic lighting stores light without the material color, so it can only be used by materials
-// whose response to light doesn't depend on anything else. Others shade every light.
-#if !defined(USE_VERTEX_LIGHTING) && !defined(LIGHT_CODE_USED) && !defined(LIGHT_BACKLIGHT_USED) && !defined(LIGHT_TRANSMITTANCE_USED) && !defined(LIGHT_RIM_USED) && !defined(LIGHT_CLEARCOAT_USED) && !defined(LIGHT_ANISOTROPY_USED) && !defined(DIFFUSE_LAMBERT_WRAP) && !defined(DIFFUSE_TOON) && !defined(SPECULAR_TOON) && !defined(USE_SHADOW_TO_OPACITY) && !defined(SHADOWS_DISABLED) && !defined(USE_MULTIVIEW)
-#define STOCHASTIC_LIGHTING_SUPPORTED
-
+#ifdef STOCHASTIC_LIGHTING_SUPPORTED
 // Returns a mask of the lights in this item that come before the given light.
 uint cluster_get_lights_before_mask(uint i, uint light_index) {
 	uint first_index = i * 32;

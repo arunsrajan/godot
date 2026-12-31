@@ -158,6 +158,10 @@ bool sc_use_stochastic_lighting() {
 	return ((sc_packed_1() >> 8) & 1U) != 0;
 }
 
+bool sc_use_ray_traced_shadows() {
+	return ((sc_packed_1() >> 9) & 1U) != 0;
+}
+
 float sc_luminance_multiplier() {
 	// Not used in clustered renderer but we share some code with the mobile renderer that requires this.
 	return 1.0;
@@ -353,6 +357,11 @@ struct ImplementationData {
 	float volumetric_fog_inv_length;
 	float volumetric_fog_detail_spread;
 	uint volumetric_fog_pad;
+
+	mat3x4 view_to_ray_traced_shadow_scene; // Transposed.
+
+	vec2 pixel_size_params; // Size of a pixel in view space: `x + y * depth`.
+	uvec2 pad3;
 };
 
 layout(set = 1, binding = 1, std140) uniform ImplementationDataBlock {
@@ -497,6 +506,10 @@ layout(set = 1, binding = 37) uniform texture2DArray sscs_buffer;
 #endif // USE_MULTIVIEW
 
 layout(set = 1, binding = 39) uniform texture2DArray stochastic_lighting_buffer; // First layer is diffuse, second is specular.
+
+#ifdef USE_RAY_TRACED_SHADOWS
+layout(set = 1, binding = 40) uniform accelerationStructureEXT ray_traced_shadow_scene;
+#endif
 
 #endif
 

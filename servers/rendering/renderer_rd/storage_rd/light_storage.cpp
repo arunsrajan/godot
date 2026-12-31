@@ -731,26 +731,22 @@ bool LightStorage::_light_can_use_stochastic_lighting(const Light *p_light) {
 		return false;
 	}
 
-	// These depend on data that's not available outside of the scene shader (such as the layers of the object),
-	// or are not supported yet.
-	return !p_light->projector.is_valid() &&
-			!p_light->negative &&
+	// These depend on data that's not available outside of the scene shader (such as the layers of the object).
+	return !p_light->negative &&
 			p_light->param[RSE::LIGHT_PARAM_ENERGY] >= 0.0 &&
 			p_light->cull_mask == 0xFFFFFFFF &&
 			p_light->bake_mode != RSE::LIGHT_BAKE_STATIC;
 }
 
-bool LightStorage::light_instance_can_use_ray_traced_shadow(RID p_light_instance, bool p_using_volumetric_fog) const {
+bool LightStorage::light_instance_can_use_ray_traced_shadow(RID p_light_instance) const {
 	const LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
 	ERR_FAIL_NULL_V(light_instance, false);
 	const Light *light = light_owner.get_or_null(light_instance->light);
 	ERR_FAIL_NULL_V(light, false);
 
-	// Everything else that needs the shadow of the light can only use a shadow map.
 	return light->shadow &&
 			_light_can_use_stochastic_lighting(light) &&
-			light->shadow_caster_mask == 0xFFFFFFFF &&
-			!(p_using_volumetric_fog && light->param[RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY] > 0.001);
+			light->shadow_caster_mask == 0xFFFFFFFF;
 }
 
 void LightStorage::light_instance_set_use_ray_traced_shadow(RID p_light_instance, bool p_enable) {
@@ -1331,6 +1327,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			}
 		} else if (needs_shadow && in_shadow_range) {
 			light_data.shadow_opacity = light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY] * shadow_opacity_fade;
+			light_data.transmittance_bias = light->param[RSE::LIGHT_PARAM_TRANSMITTANCE_BIAS];
 			light_data.ray_traced_shadow = light->reverse_cull ? 2.0 : 1.0;
 			light_data.soft_shadow_size = size * light->param[RSE::LIGHT_PARAM_SHADOW_BLUR];
 			ray_traced_shadow_count++;

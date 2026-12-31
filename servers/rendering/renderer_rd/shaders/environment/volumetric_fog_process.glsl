@@ -1,8 +1,12 @@
 #[compute]
 
-#version 450
+#version 460
 
 #VERSION_DEFINES
+
+#ifdef USE_RAY_TRACED_SHADOWS
+#extension GL_EXT_ray_query : enable
+#endif
 
 #ifdef USE_VULKAN_MEMORY_MODEL
 #pragma use_vulkan_memory_model
@@ -186,10 +190,17 @@ layout(set = 0, binding = 15, std140) uniform Params {
 	mat4 to_prev_view;
 
 	mat3 radiance_inverse_xform;
+
+	mat3x4 view_to_ray_traced_shadow_scene; // Transposed.
 }
 params;
 
 layout(set = 0, binding = 16) uniform texture3D prev_density_texture;
+
+#ifdef USE_RAY_TRACED_SHADOWS
+layout(set = 0, binding = 22) uniform accelerationStructureEXT ray_traced_shadow_scene;
+#include "../ray_traced_shadow_inc.glsl"
+#endif
 
 #ifdef NO_IMAGE_ATOMICS
 layout(set = 0, binding = 17) buffer density_only_map_buffer {
@@ -284,6 +295,17 @@ const vec3 halton_map[TEMPORAL_FRAMES] = vec3[](
 
 // Higher values will make light in volumetric fog fade out sooner when it's occluded by shadow.
 const float INV_FOG_FADE = 10.0;
+
+#ifdef USE_RAY_TRACED_SHADOWS
+float get_ray_traced_shadow(LightData light, vec3 view_pos) {
+	vec3 ray = light.position - view_pos;
+	float ray_length = max(length(ray), 1e-6);
+	vec3 origin = vec4(view_pos, 1.0) * params.view_to_ray_traced_shadow_scene;
+	ray = vec4(ray, 0.0) * params.view_to_ray_traced_shadow_scene;
+	float caster_distance = trace_shadow_caster_distance(origin, ray, get_shadow_ray_end(ray_length, light.inv_radius), light.ray_traced_shadow > 1.5);
+	return exp(-caster_distance * ray_length * INV_FOG_FADE);
+}
+#endif
 
 void main() {
 	vec3 fog_cell_size = 1.0 / vec3(params.fog_volume_size);
@@ -490,7 +512,12 @@ void main() {
 
 						vec3 light = omni_lights.data[light_index].color;
 
-						if (omni_lights.data[light_index].shadow_opacity > 0.001) {
+#ifdef USE_RAY_TRACED_SHADOWS
+						if (omni_lights.data[light_index].ray_traced_shadow > 0.0) {
+							shadow_attenuation = mix(1.0 - omni_lights.data[light_index].shadow_opacity, 1.0, get_ray_traced_shadow(omni_lights.data[light_index], view_pos));
+						}
+#endif
+						if (omni_lights.data[light_index].ray_traced_shadow == 0.0 && omni_lights.data[light_index].shadow_opacity > 0.001) {
 							//has shadow
 							vec4 uv_rect = omni_lights.data[light_index].atlas_rect;
 							vec2 flip_offset = omni_lights.data[light_index].direction.xy;
@@ -564,7 +591,12 @@ void main() {
 
 						vec3 light = spot_lights.data[light_index].color;
 
-						if (spot_lights.data[light_index].shadow_opacity > 0.001) {
+#ifdef USE_RAY_TRACED_SHADOWS
+						if (spot_lights.data[light_index].ray_traced_shadow > 0.0) {
+							shadow_attenuation = mix(1.0 - spot_lights.data[light_index].shadow_opacity, 1.0, get_ray_traced_shadow(spot_lights.data[light_index], view_pos));
+						}
+#endif
+						if (spot_lights.data[light_index].ray_traced_shadow == 0.0 && spot_lights.data[light_index].shadow_opacity > 0.001) {
 							//has shadow
 							vec4 uv_rect = spot_lights.data[light_index].atlas_rect;
 
