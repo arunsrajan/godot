@@ -26,11 +26,10 @@
 // As a result, the denoiser can't blur or delay any lighting detail other than what is only known by the estimate. See
 // "Combining Analytic Direct Illumination and Stochastic Shadows" by Heitz et al. for details on this technique.
 
-#define TILE_SIZE 8
-
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 #include "../light_data_inc.glsl"
+#include "stochastic_lighting_inc.glsl"
 
 #define M_PI 3.14159265359
 #define MAX_SAMPLES 8
@@ -107,8 +106,7 @@ layout(set = 0, binding = 4, std430) restrict readonly buffer ClusterBuffer {
 cluster_buffer;
 
 layout(rgba32ui, set = 0, binding = 5) uniform restrict writeonly uimage2DArray tiles;
-layout(r32ui, set = 0, binding = 6) uniform restrict writeonly uimage2DArray visible_lights;
-layout(set = 0, binding = 7) uniform usampler2DArray previous_visible_lights;
+layout(set = 0, binding = 6) uniform usampler2DArray previous_visible_lights;
 
 #endif // MODE_TILES
 
@@ -117,7 +115,7 @@ layout(set = 0, binding = 7) uniform usampler2DArray previous_visible_lights;
 layout(set = 0, binding = 4) uniform sampler2D normal_roughness_buffer;
 layout(set = 0, binding = 5) uniform usampler2DArray tiles;
 // One bit for each light that was not in shadow, using the ID of the light as index. Different lights may use the same ID.
-layout(r32ui, set = 0, binding = 6) uniform restrict uimage2DArray visible_lights;
+layout(r32ui, set = 0, binding = 6) uniform restrict writeonly uimage2DArray visible_lights;
 layout(set = 0, binding = 7) uniform sampler2DShadow shadow_atlas_compare;
 layout(set = 0, binding = 8) uniform sampler2D shadow_atlas;
 
@@ -125,8 +123,8 @@ layout(rgba16f, set = 0, binding = 9) uniform restrict writeonly image2D diffuse
 layout(rgba16f, set = 0, binding = 10) uniform restrict writeonly image2D specular_output;
 
 #ifdef USE_DENOISER
-layout(rgba16f, set = 0, binding = 11) uniform restrict writeonly image2D diffuse_ratio_output;
-layout(rgba16f, set = 0, binding = 12) uniform restrict writeonly image2D specular_ratio_output;
+layout(rg32ui, set = 0, binding = 11) uniform restrict writeonly uimage2D ratio_output; // Diffuse and specular.
+layout(r32ui, set = 0, binding = 12) uniform restrict writeonly uimage2D noisy_tiles; // Whether the ratio of any pixel is not 1.0.
 #endif
 
 #endif // MODE_LIGHTING
@@ -349,9 +347,6 @@ void main() {
 		return;
 	}
 	ivec2 to_pixel = min(from_pixel + TILE_SIZE, params.screen_size);
-
-	imageStore(visible_lights, ivec3(tile, 0), uvec4(0));
-	imageStore(visible_lights, ivec3(tile, 1), uvec4(0));
 
 	float min_raw_depth = 1.0;
 	float max_raw_depth = 0.0;
@@ -719,13 +714,13 @@ float get_screen_space_shadow(vec3 light_position, Surface surface, float random
 
 /* Lighting */
 
-void main() {
-	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-	if (any(greaterThanEqual(pixel, params.screen_size))) {
-		return;
-	}
+// Workgroups are the same as tiles.
+shared uint shared_visible_lights[2];
+#ifdef USE_DENOISER
+shared uint shared_noisy;
+#endif
 
-	ivec2 tile = pixel / TILE_SIZE;
+void shade_pixel(ivec2 pixel, ivec2 tile) {
 	float raw_depth = texelFetch(depth_buffer, pixel, 0).r;
 	uvec4 tile_header = texelFetch(tiles, ivec3(tile, TILE_LAYER_HEADER), 0);
 	uint light_count = tile_header.x;
@@ -735,8 +730,7 @@ void main() {
 		imageStore(diffuse_output, pixel, vec4(0.0));
 		imageStore(specular_output, pixel, vec4(0.0));
 #ifdef USE_DENOISER
-		imageStore(diffuse_ratio_output, pixel, vec4(0.0));
-		imageStore(specular_ratio_output, pixel, vec4(0.0));
+		imageStore(ratio_output, pixel, uvec4(RATIO_NOT_LIT));
 #endif
 		return;
 	}
@@ -828,11 +822,21 @@ void main() {
 		// Systematic sampling: this uses evenly spaced positions with the same random offset, so a single iteration is enough.
 		uint candidate = 0;
 		float cumulative_weight = candidate_weights[0];
+		// If there are enough samples for all lights, use the same number for each instead, as this has less noise.
+		bool sample_all = candidate_count <= params.sample_count;
 		for (uint i = 0; i < params.sample_count; i++) {
-			float position = (float(i) + noise) / float(params.sample_count) * candidate_weight_sum;
-			while (position >= cumulative_weight && candidate < candidate_count - 1) {
-				candidate++;
-				cumulative_weight += candidate_weights[candidate];
+			float weight;
+			if (sample_all) {
+				candidate = i % candidate_count;
+				weight = 1.0 / float((params.sample_count - candidate - 1) / candidate_count + 1);
+			} else {
+				float position = (float(i) + noise) / float(params.sample_count) * candidate_weight_sum;
+				while (position >= cumulative_weight && candidate < candidate_count - 1) {
+					candidate++;
+					cumulative_weight += candidate_weights[candidate];
+				}
+				// Divide by the probability of having selected this light.
+				weight = candidate_weight_sum / (candidate_weights[candidate] * float(params.sample_count));
 			}
 
 			uint light_id = candidates[candidate];
@@ -851,13 +855,11 @@ void main() {
 			}
 			if (shadow > 0.0) {
 				uint id = uint(light.stochastic_lighting_id);
-				imageAtomicOr(visible_lights, ivec3(tile, id >> 5), 1u << (id & 31u));
+				atomicOr(shared_visible_lights[id >> 5], 1u << (id & 31u));
 			}
 			shadow = mix(1.0, shadow, light.shadow_opacity);
 
-			// Divide by the probability of having selected this light.
-			float weight = candidate_light_weights[candidate] * candidate_weight_sum / (candidate_weights[candidate] * float(params.sample_count));
-			lighting_add(lighting, light_sample_get(light, is_spot, surface.position), surface, weight * shadow);
+			lighting_add(lighting, light_sample_get(light, is_spot, surface.position), surface, candidate_light_weights[candidate] * weight * shadow);
 
 			if (debug_samples) {
 				uint color_hash = hash_pcg(light_id + 1u);
@@ -891,13 +893,47 @@ void main() {
 
 	vec3 diffuse_ratio = mix(vec3(1.0), lighting.diffuse / max(unshadowed_lighting.diffuse, vec3(FLT_MIN)), greaterThan(unshadowed_lighting.diffuse, vec3(FLT_MIN)));
 	vec3 specular_ratio = mix(vec3(1.0), lighting.specular / max(unshadowed_lighting.specular, vec3(FLT_MIN)), greaterThan(unshadowed_lighting.specular, vec3(FLT_MIN)));
-	// Pixels that are not lit have no meaningful ratio, so the denoiser must ignore them.
-	bool is_lit = luminance(unshadowed_lighting.diffuse) > 0.0;
-	imageStore(diffuse_ratio_output, pixel, vec4(min(diffuse_ratio, vec3(HALF_MAX)), is_lit ? 1.0 : 0.0));
-	imageStore(specular_ratio_output, pixel, vec4(min(specular_ratio, vec3(HALF_MAX)), 0.0));
+	if (luminance(unshadowed_lighting.diffuse) > 0.0) {
+		uvec2 packed_ratio = uvec2(pack_ratio(diffuse_ratio), pack_ratio(specular_ratio));
+		imageStore(ratio_output, pixel, uvec4(packed_ratio, 0, 0));
+		if (any(notEqual(packed_ratio, uvec2(pack_ratio(vec3(1.0)))))) {
+			atomicOr(shared_noisy, 1u);
+		}
+	} else {
+		// These have no meaningful ratio.
+		imageStore(ratio_output, pixel, uvec4(RATIO_NOT_LIT));
+	}
 #else
 	lighting_store(lighting, pixel);
 #endif
+}
+
+void main() {
+	if (gl_LocalInvocationIndex == 0) {
+		shared_visible_lights[0] = 0;
+		shared_visible_lights[1] = 0;
+#ifdef USE_DENOISER
+		shared_noisy = 0;
+#endif
+	}
+	memoryBarrierShared();
+	barrier();
+
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 tile = ivec2(gl_WorkGroupID.xy);
+	if (all(lessThan(pixel, params.screen_size))) {
+		shade_pixel(pixel, tile);
+	}
+
+	memoryBarrierShared();
+	barrier();
+	if (gl_LocalInvocationIndex == 0) {
+		imageStore(visible_lights, ivec3(tile, 0), uvec4(shared_visible_lights[0]));
+		imageStore(visible_lights, ivec3(tile, 1), uvec4(shared_visible_lights[1]));
+#ifdef USE_DENOISER
+		imageStore(noisy_tiles, tile, uvec4(shared_noisy));
+#endif
+	}
 }
 
 #endif // MODE_LIGHTING

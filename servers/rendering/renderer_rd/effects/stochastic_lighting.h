@@ -42,8 +42,17 @@
 #define RB_STOCHASTIC_LIGHTING_VISIBLE_LIGHTS_0 SNAME("visible_lights_0")
 #define RB_STOCHASTIC_LIGHTING_VISIBLE_LIGHTS_1 SNAME("visible_lights_1")
 #define RB_STOCHASTIC_LIGHTING_RATIO SNAME("ratio")
+#define RB_STOCHASTIC_LIGHTING_FILTERED_RATIO SNAME("filtered_ratio")
+#define RB_STOCHASTIC_LIGHTING_NOISE SNAME("noise")
+#define RB_STOCHASTIC_LIGHTING_NOISY_TILES SNAME("noisy_tiles")
 #define RB_STOCHASTIC_LIGHTING_HISTORY_0 SNAME("history_0")
 #define RB_STOCHASTIC_LIGHTING_HISTORY_1 SNAME("history_1")
+#define RB_STOCHASTIC_LIGHTING_SURFACE_0 SNAME("surface_0")
+#define RB_STOCHASTIC_LIGHTING_SURFACE_1 SNAME("surface_1")
+#define RB_STOCHASTIC_LIGHTING_FRAMES_0 SNAME("frames_0")
+#define RB_STOCHASTIC_LIGHTING_FRAMES_1 SNAME("frames_1")
+#define RB_STOCHASTIC_LIGHTING_TILE_STATE_0 SNAME("tile_state_0")
+#define RB_STOCHASTIC_LIGHTING_TILE_STATE_1 SNAME("tile_state_1")
 
 namespace RendererRD {
 
@@ -164,16 +173,10 @@ private:
 	};
 
 	enum DenoiseMode {
+		DENOISE_MODE_TILES,
 		DENOISE_MODE_TEMPORAL,
 		DENOISE_MODE_SPATIAL,
 		DENOISE_MODE_MAX,
-	};
-
-	enum HistoryLayer {
-		HISTORY_LAYER_DIFFUSE,
-		HISTORY_LAYER_SPECULAR,
-		HISTORY_LAYER_SURFACE,
-		HISTORY_LAYER_MAX,
 	};
 
 	enum DenoiseFlags {
@@ -182,8 +185,7 @@ private:
 	};
 
 	enum SpatialFlags {
-		SPATIAL_FLAG_FIRST = 1 << 0,
-		SPATIAL_FLAG_LAST = 1 << 1,
+		SPATIAL_FLAG_LAST = 1 << 0,
 	};
 
 	// Must match the shader.
@@ -200,9 +202,9 @@ private:
 
 	// Must match the shader.
 	struct SpatialPushConstant {
-		int32_t step_size;
+		int32_t offset[2];
+		float noise_scale;
 		uint32_t flags;
-		uint32_t pad[2];
 	};
 
 	StochasticLightingShaderRD shader;

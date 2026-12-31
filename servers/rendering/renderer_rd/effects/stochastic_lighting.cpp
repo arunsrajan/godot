@@ -32,6 +32,7 @@
 
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
+#include "servers/rendering/rendering_server_globals.h"
 
 using namespace RendererRD;
 
@@ -51,6 +52,7 @@ StochasticLighting::StochasticLighting() {
 
 	{
 		Vector<String> modes;
+		modes.push_back("\n#define MODE_TILES\n"); // DENOISE_MODE_TILES
 		modes.push_back("\n#define MODE_TEMPORAL\n"); // DENOISE_MODE_TEMPORAL
 		modes.push_back("\n#define MODE_SPATIAL\n"); // DENOISE_MODE_SPATIAL
 		denoise_shader.initialize(modes);
@@ -119,78 +121,115 @@ void StochasticLighting::_denoise(Ref<RenderSceneBuffersRD> p_render_buffers, Re
 	const uint32_t previous_index = r_state.history_index;
 	const uint32_t current_index = 1 - previous_index;
 	const StringName history_names[2] = { RB_STOCHASTIC_LIGHTING_HISTORY_0, RB_STOCHASTIC_LIGHTING_HISTORY_1 };
+	const StringName surface_names[2] = { RB_STOCHASTIC_LIGHTING_SURFACE_0, RB_STOCHASTIC_LIGHTING_SURFACE_1 };
+	const StringName frames_names[2] = { RB_STOCHASTIC_LIGHTING_FRAMES_0, RB_STOCHASTIC_LIGHTING_FRAMES_1 };
+	const StringName tile_state_names[2] = { RB_STOCHASTIC_LIGHTING_TILE_STATE_0, RB_STOCHASTIC_LIGHTING_TILE_STATE_1 };
 
-	RID lighting[LAYER_MAX];
-	RID ratio[LAYER_MAX];
-	for (uint32_t i = 0; i < LAYER_MAX; i++) {
-		lighting[i] = p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING, i, 0);
-		ratio[i] = p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_RATIO, i, 0);
-	}
-	RID previous_history[HISTORY_LAYER_MAX];
-	RID current_history[HISTORY_LAYER_MAX];
-	for (uint32_t i = 0; i < HISTORY_LAYER_MAX; i++) {
-		previous_history[i] = p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, history_names[previous_index], i, 0);
-		current_history[i] = p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, history_names[current_index], i, 0);
-	}
+	RID depth = p_render_buffers->get_depth_texture(0);
+	RID ratio = p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_RATIO);
+	RID filtered_ratio = p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_FILTERED_RATIO);
+	RID noise = p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_NOISE);
+	RID previous_surface = p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, surface_names[previous_index]);
+	RID surface = p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, surface_names[current_index]);
+	RID tile_state = p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, tile_state_names[current_index]);
+	RID previous_diffuse = p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, history_names[previous_index], LAYER_DIFFUSE, 0);
 
 	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	RID linear_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
 	RD::Uniform u_params(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 0, denoise_uniform_buffer);
+	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { nearest_sampler, depth });
 
+	RENDER_TIMESTAMP("Stochastic Lighting: Denoise Tiles");
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
+
+	{
+		RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_TILES);
+
+		RD::Uniform u_ratio(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, { nearest_sampler, ratio });
+		RD::Uniform u_noisy_tiles(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, { nearest_sampler, p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_NOISY_TILES) });
+		RD::Uniform u_previous_tile_state(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, { nearest_sampler, p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, tile_state_names[previous_index]) });
+		RD::Uniform u_diffuse_history(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, { nearest_sampler, previous_diffuse });
+		RD::Uniform u_surface_history(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, { nearest_sampler, previous_surface });
+		RD::Uniform u_tile_state(RD::UNIFORM_TYPE_IMAGE, 7, tile_state);
+
+		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, denoise_pipelines[DENOISE_MODE_TILES].get_rid());
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_params, u_depth, u_ratio, u_noisy_tiles, u_previous_tile_state, u_diffuse_history, u_surface_history, u_tile_state), 0);
+		// One thread for each tile.
+		RD::get_singleton()->compute_list_dispatch_threads(compute_list, Math::division_round_up((uint32_t)size.width, TILE_SIZE), Math::division_round_up((uint32_t)size.height, TILE_SIZE), 1);
+	}
+
+	RD::get_singleton()->compute_list_end();
+	RENDER_TIMESTAMP("Stochastic Lighting: Denoise Temporal");
+	compute_list = RD::get_singleton()->compute_list_begin();
 
 	{
 		RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_TEMPORAL);
 
-		RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { nearest_sampler, p_render_buffers->get_depth_texture(0) });
+		// Only the history uses filtering.
 		RD::Uniform u_normal_roughness(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, { nearest_sampler, p_settings.normal_roughness });
-		RD::Uniform u_diffuse(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, { nearest_sampler, ratio[LAYER_DIFFUSE] });
-		RD::Uniform u_specular(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, { nearest_sampler, ratio[LAYER_SPECULAR] });
-		RD::Uniform u_diffuse_history(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, { nearest_sampler, previous_history[HISTORY_LAYER_DIFFUSE] });
-		RD::Uniform u_specular_history(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, { nearest_sampler, previous_history[HISTORY_LAYER_SPECULAR] });
-		RD::Uniform u_surface_history(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, { nearest_sampler, previous_history[HISTORY_LAYER_SURFACE] });
-		RD::Uniform u_diffuse_output(RD::UNIFORM_TYPE_IMAGE, 8, current_history[HISTORY_LAYER_DIFFUSE]);
-		RD::Uniform u_specular_output(RD::UNIFORM_TYPE_IMAGE, 9, current_history[HISTORY_LAYER_SPECULAR]);
-		RD::Uniform u_surface_output(RD::UNIFORM_TYPE_IMAGE, 10, current_history[HISTORY_LAYER_SURFACE]);
+		RD::Uniform u_ratio(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, { nearest_sampler, ratio });
+		RD::Uniform u_tile_state(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, { linear_sampler, tile_state });
+		RD::Uniform u_diffuse_history(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, { linear_sampler, previous_diffuse });
+		RD::Uniform u_specular_history(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, { linear_sampler, p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, history_names[previous_index], LAYER_SPECULAR, 0) });
+		RD::Uniform u_surface_history(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, { nearest_sampler, previous_surface });
+		RD::Uniform u_frames_history(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, { linear_sampler, p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, frames_names[previous_index]) });
+		RD::Uniform u_diffuse_output(RD::UNIFORM_TYPE_IMAGE, 9, p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, history_names[current_index], LAYER_DIFFUSE, 0));
+		RD::Uniform u_specular_output(RD::UNIFORM_TYPE_IMAGE, 10, p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, history_names[current_index], LAYER_SPECULAR, 0));
+		RD::Uniform u_surface_output(RD::UNIFORM_TYPE_IMAGE, 11, surface);
+		RD::Uniform u_frames_output(RD::UNIFORM_TYPE_IMAGE, 12, p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, frames_names[current_index]));
+		RD::Uniform u_ratio_output(RD::UNIFORM_TYPE_IMAGE, 13, filtered_ratio);
+		RD::Uniform u_noise_output(RD::UNIFORM_TYPE_IMAGE, 14, noise);
 
 		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, denoise_pipelines[DENOISE_MODE_TEMPORAL].get_rid());
-		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_params, u_depth, u_normal_roughness, u_diffuse, u_specular, u_diffuse_history, u_specular_history, u_surface_history, u_diffuse_output, u_specular_output, u_surface_output), 0);
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_params, u_depth, u_normal_roughness, u_ratio, u_tile_state, u_diffuse_history, u_specular_history, u_surface_history, u_frames_history, u_diffuse_output, u_specular_output, u_surface_output, u_frames_output, u_ratio_output, u_noise_output), 0);
 		RD::get_singleton()->compute_list_dispatch_threads(compute_list, size.width, size.height, 1);
-		RD::get_singleton()->compute_list_add_barrier(compute_list);
 	}
+
+	RD::get_singleton()->compute_list_end();
+	RENDER_TIMESTAMP("Stochastic Lighting: Denoise Spatial");
+	compute_list = RD::get_singleton()->compute_list_begin();
 
 	{
 		RID shader_rid = denoise_shader.version_get_shader(denoise_shader_version, DENOISE_MODE_SPATIAL);
 		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, denoise_pipelines[DENOISE_MODE_SPATIAL].get_rid());
 
-		const uint32_t pass_count = 1 + (uint32_t)p_settings.denoiser_quality;
-		const RID *input = current_history;
+		RD::Uniform u_surface(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, { nearest_sampler, surface });
+		RD::Uniform u_noise(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, { nearest_sampler, noise });
+		RD::Uniform u_tile_state(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, { nearest_sampler, tile_state });
+		RD::Uniform u_diffuse_output(RD::UNIFORM_TYPE_IMAGE, 6, p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING, LAYER_DIFFUSE, 0));
+		RD::Uniform u_specular_output(RD::UNIFORM_TYPE_IMAGE, 7, p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING, LAYER_SPECULAR, 0));
+
+		// Alternates between diagonal and axis-aligned samples.
+		constexpr uint32_t MAX_PASSES = 4;
+		static const Vector2i offsets[MAX_PASSES] = { Vector2i(1, 1), Vector2i(2, 0), Vector2i(3, 3), Vector2i(6, 0) };
+		// How much noise is left after the previous passes.
+		static const float noise_scales[MAX_PASSES] = { 1.0, 0.5, 0.28, 0.16 };
+
+		const uint32_t pass_count = MIN(1 + (uint32_t)p_settings.denoiser_quality, MAX_PASSES);
 		for (uint32_t i = 0; i < pass_count; i++) {
 			const bool last = i == pass_count - 1;
-			// The previous history is not needed anymore, so it can be used for intermediate results.
-			const RID *output = last ? lighting : (i % 2 == 0 ? ratio : previous_history);
 
 			SpatialPushConstant push_constant;
 			memset(&push_constant, 0, sizeof(SpatialPushConstant));
-			push_constant.step_size = 1 << i;
-			push_constant.flags = (i == 0 ? SPATIAL_FLAG_FIRST : 0) | (last ? SPATIAL_FLAG_LAST : 0);
+			push_constant.offset[0] = offsets[i].x;
+			push_constant.offset[1] = offsets[i].y;
+			push_constant.noise_scale = noise_scales[i];
+			push_constant.flags = last ? SPATIAL_FLAG_LAST : 0;
 
-			RD::Uniform u_diffuse(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { nearest_sampler, input[LAYER_DIFFUSE] });
-			RD::Uniform u_specular(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, { nearest_sampler, input[LAYER_SPECULAR] });
-			RD::Uniform u_surface(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, { nearest_sampler, current_history[HISTORY_LAYER_SURFACE] });
-			RD::Uniform u_diffuse_output(RD::UNIFORM_TYPE_IMAGE, 4, output[LAYER_DIFFUSE]);
-			RD::Uniform u_specular_output(RD::UNIFORM_TYPE_IMAGE, 5, output[LAYER_SPECULAR]);
+			RD::Uniform u_ratio(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { nearest_sampler, i % 2 == 0 ? filtered_ratio : ratio });
+			RD::Uniform u_ratio_output(RD::UNIFORM_TYPE_IMAGE, 5, i % 2 == 0 ? ratio : filtered_ratio);
 
-			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_params, u_diffuse, u_specular, u_surface, u_diffuse_output, u_specular_output), 0);
+			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_params, u_ratio, u_surface, u_noise, u_tile_state, u_ratio_output, u_diffuse_output, u_specular_output), 0);
 			RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(SpatialPushConstant));
 			RD::get_singleton()->compute_list_dispatch_threads(compute_list, size.width, size.height, 1);
 			if (!last) {
 				RD::get_singleton()->compute_list_add_barrier(compute_list);
 			}
-			input = output;
 		}
 	}
 
 	RD::get_singleton()->compute_list_end();
+	RENDER_TIMESTAMP("Stochastic Lighting: End");
 
 	r_state.history_index = current_index;
 	r_state.history_valid = true;
@@ -214,13 +253,13 @@ void StochasticLighting::process(Ref<RenderSceneBuffersRD> p_render_buffers, Ren
 	}
 
 	const Size2i size = p_render_buffers->get_internal_size();
+	const Size2i tile_count = Size2i(Math::division_round_up((uint32_t)size.width, TILE_SIZE), Math::division_round_up((uint32_t)size.height, TILE_SIZE));
 
 	if (!p_render_buffers->has_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_TILES)) {
-		const Size2i tile_count = Size2i(Math::division_round_up((uint32_t)size.width, TILE_SIZE), Math::division_round_up((uint32_t)size.height, TILE_SIZE));
 		const uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
 		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_TILES, RD::DATA_FORMAT_R32G32B32A32_UINT, usage_bits, RD::TEXTURE_SAMPLES_1, tile_count, TILE_LAYERS);
-		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_VISIBLE_LIGHTS_0, RD::DATA_FORMAT_R32_UINT, usage_bits | RD::TEXTURE_USAGE_STORAGE_ATOMIC_BIT, RD::TEXTURE_SAMPLES_1, tile_count, 2);
-		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_VISIBLE_LIGHTS_1, RD::DATA_FORMAT_R32_UINT, usage_bits | RD::TEXTURE_USAGE_STORAGE_ATOMIC_BIT, RD::TEXTURE_SAMPLES_1, tile_count, 2);
+		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_VISIBLE_LIGHTS_0, RD::DATA_FORMAT_R32_UINT, usage_bits, RD::TEXTURE_SAMPLES_1, tile_count, 2);
+		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_VISIBLE_LIGHTS_1, RD::DATA_FORMAT_R32_UINT, usage_bits, RD::TEXTURE_SAMPLES_1, tile_count, 2);
 		r_state.visible_lights_valid = false;
 	}
 
@@ -228,9 +267,18 @@ void StochasticLighting::process(Ref<RenderSceneBuffersRD> p_render_buffers, Ren
 		r_state.history_valid = false;
 	} else if (!p_render_buffers->has_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_RATIO)) {
 		const uint32_t usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT;
-		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_RATIO, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1, Size2i(), LAYER_MAX);
-		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_HISTORY_0, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1, Size2i(), HISTORY_LAYER_MAX);
-		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_HISTORY_1, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1, Size2i(), HISTORY_LAYER_MAX);
+		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_RATIO, RD::DATA_FORMAT_R32G32_UINT, usage_bits);
+		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_FILTERED_RATIO, RD::DATA_FORMAT_R32G32_UINT, usage_bits);
+		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_NOISE, RD::DATA_FORMAT_R16G16_SFLOAT, usage_bits);
+		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_NOISY_TILES, RD::DATA_FORMAT_R32_UINT, usage_bits, RD::TEXTURE_SAMPLES_1, tile_count);
+		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_SURFACE_0, RD::DATA_FORMAT_R32_UINT, usage_bits);
+		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_SURFACE_1, RD::DATA_FORMAT_R32_UINT, usage_bits);
+		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_FRAMES_0, RD::DATA_FORMAT_R8_UNORM, usage_bits);
+		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_FRAMES_1, RD::DATA_FORMAT_R8_UNORM, usage_bits);
+		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_TILE_STATE_0, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1, tile_count);
+		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_TILE_STATE_1, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1, tile_count);
+		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_HISTORY_0, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1, Size2i(), LAYER_MAX);
+		p_render_buffers->create_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_HISTORY_1, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, usage_bits, RD::TEXTURE_SAMPLES_1, Size2i(), LAYER_MAX);
 		r_state.history_valid = false;
 	}
 
@@ -283,8 +331,8 @@ void StochasticLighting::process(Ref<RenderSceneBuffersRD> p_render_buffers, Ren
 	RD::Uniform u_depth(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, { nearest_sampler, p_render_buffers->get_depth_texture(0) });
 	RD::Uniform u_omni_lights(RD::UNIFORM_TYPE_STORAGE_BUFFER, 2, p_settings.omni_light_buffer);
 	RD::Uniform u_spot_lights(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, p_settings.spot_light_buffer);
-	RD::Uniform u_visible_lights(RD::UNIFORM_TYPE_IMAGE, 6, visible_lights);
 
+	RENDER_TIMESTAMP("Stochastic Lighting: Light Tiles");
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
 
 	{
@@ -292,14 +340,17 @@ void StochasticLighting::process(Ref<RenderSceneBuffersRD> p_render_buffers, Ren
 
 		RD::Uniform u_cluster(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, p_settings.cluster_buffer);
 		RD::Uniform u_tiles(RD::UNIFORM_TYPE_IMAGE, 5, tiles);
-		RD::Uniform u_previous_visible_lights(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, { nearest_sampler, previous_visible_lights });
+		RD::Uniform u_previous_visible_lights(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 6, { nearest_sampler, previous_visible_lights });
 
 		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipelines[SAMPLE_MODE_TILES].get_rid());
-		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_params, u_depth, u_omni_lights, u_spot_lights, u_cluster, u_tiles, u_visible_lights, u_previous_visible_lights), 0);
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_params, u_depth, u_omni_lights, u_spot_lights, u_cluster, u_tiles, u_previous_visible_lights), 0);
 		// One thread for each tile.
-		RD::get_singleton()->compute_list_dispatch_threads(compute_list, Math::division_round_up((uint32_t)size.width, TILE_SIZE), Math::division_round_up((uint32_t)size.height, TILE_SIZE), 1);
-		RD::get_singleton()->compute_list_add_barrier(compute_list);
+		RD::get_singleton()->compute_list_dispatch_threads(compute_list, tile_count.width, tile_count.height, 1);
 	}
+
+	RD::get_singleton()->compute_list_end();
+	RENDER_TIMESTAMP("Stochastic Lighting: Sampling");
+	compute_list = RD::get_singleton()->compute_list_begin();
 
 	{
 		const SampleMode mode = use_denoiser ? SAMPLE_MODE_LIGHTING_DENOISER : SAMPLE_MODE_LIGHTING;
@@ -307,6 +358,7 @@ void StochasticLighting::process(Ref<RenderSceneBuffersRD> p_render_buffers, Ren
 
 		RD::Uniform u_normal_roughness(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, { nearest_sampler, p_settings.normal_roughness });
 		RD::Uniform u_tiles(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 5, { nearest_sampler, tiles });
+		RD::Uniform u_visible_lights(RD::UNIFORM_TYPE_IMAGE, 6, visible_lights);
 		RD::Uniform u_shadow_atlas_compare(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 7, { p_settings.shadow_sampler, p_settings.shadow_atlas });
 		RD::Uniform u_shadow_atlas(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 8, { linear_sampler, p_settings.shadow_atlas });
 		RD::Uniform u_diffuse(RD::UNIFORM_TYPE_IMAGE, 9, p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING, LAYER_DIFFUSE, 0));
@@ -314,9 +366,9 @@ void StochasticLighting::process(Ref<RenderSceneBuffersRD> p_render_buffers, Ren
 
 		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipelines[mode].get_rid());
 		if (use_denoiser) {
-			RD::Uniform u_diffuse_ratio(RD::UNIFORM_TYPE_IMAGE, 11, p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_RATIO, LAYER_DIFFUSE, 0));
-			RD::Uniform u_specular_ratio(RD::UNIFORM_TYPE_IMAGE, 12, p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_RATIO, LAYER_SPECULAR, 0));
-			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_params, u_depth, u_omni_lights, u_spot_lights, u_normal_roughness, u_tiles, u_visible_lights, u_shadow_atlas_compare, u_shadow_atlas, u_diffuse, u_specular, u_diffuse_ratio, u_specular_ratio), 0);
+			RD::Uniform u_ratio(RD::UNIFORM_TYPE_IMAGE, 11, p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_RATIO));
+			RD::Uniform u_noisy_tiles(RD::UNIFORM_TYPE_IMAGE, 12, p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_NOISY_TILES));
+			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_params, u_depth, u_omni_lights, u_spot_lights, u_normal_roughness, u_tiles, u_visible_lights, u_shadow_atlas_compare, u_shadow_atlas, u_diffuse, u_specular, u_ratio, u_noisy_tiles), 0);
 		} else {
 			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_params, u_depth, u_omni_lights, u_spot_lights, u_normal_roughness, u_tiles, u_visible_lights, u_shadow_atlas_compare, u_shadow_atlas, u_diffuse, u_specular), 0);
 		}
