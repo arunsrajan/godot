@@ -3254,10 +3254,21 @@
 			- [member Light3D.light_bake_mode] is not [constant Light3D.BAKE_STATIC].
 			- [member Light3D.light_cull_mask] has all layers enabled.
 			Transparent materials, and materials that use vertex shading, a custom [code]light()[/code] function, backlight, subsurface scattering transmittance, rim, clearcoat, anisotropy, shadow to opacity, or a toon or Lambert Wrap mode are always lit by every light. Reflection probes are also always lit by every light.
-			[b]Note:[/b] This property is experimental. It has a cost even if there are few lights, so it can reduce performance unless many lights with shadows overlap. Shadow maps are still rendered for every light that casts shadows.
+			[b]Note:[/b] This property is experimental. It has a cost even if there are few lights, so it can reduce performance unless many lights with shadows overlap. Shadow maps are still rendered for every light that casts shadows, unless [member rendering/lights_and_shadows/stochastic_lighting/ray_traced_shadows] is [code]true[/code].
 			[b]Note:[/b] Stochastic lighting uses the normal and roughness from the depth pre-pass, which is not affected by [Decal] nodes. The normal has limited precision, so highlights on very smooth materials may look different.
 			[b]Note:[/b] Stochastic lighting has no effect when using MSAA (see [member rendering/anti_aliasing/quality/msaa_3d]) or in XR.
 			[b]Note:[/b] Stochastic lighting is only supported in the Forward+ renderer, not Mobile or Compatibility.
+		</member>
+		<member name="rendering/lights_and_shadows/stochastic_lighting/ray_traced_shadows" type="bool" setter="" getter="" default="false">
+			If [code]true[/code], shadows of lights that use stochastic lighting are ray traced by the GPU when [member rendering/lights_and_shadows/stochastic_lighting/enabled] is [code]true[/code]. No shadow maps are rendered for these lights, and they don't need space in the shadow atlas. This can improve performance if there are many lights whose shadow maps have to be updated often, but tracing rays can also be slower than using shadow maps, depending on the GPU. Shadows are sharp if [member Light3D.light_size] is [code]0.0[/code], and their softness is accurate otherwise. The bias, normal bias and filter quality of shadows have no effect.
+			Shadow maps are still used for lights that meet any of the following conditions:
+			- [member Light3D.shadow_caster_mask] doesn't have all layers enabled.
+			- [member Light3D.light_volumetric_fog_energy] is greater than [code]0.0[/code] while volumetric fog is enabled.
+			- An object in the light's range uses a transparent material, or another material that doesn't support stochastic lighting.
+			- An object in the light's range casts shadows with alpha scissor, alpha hash, or a shader that moves vertices or discards pixels.
+			- An object in the light's range casts shadows and is not a triangle mesh or a [MultiMesh] whose transforms were set from the CPU.
+			[b]Note:[/b] This requires a GPU and driver that support ray queries. Otherwise, a warning is printed and shadow maps are used.
+			[b]Note:[/b] This increases video memory usage, as an acceleration structure is stored for every mesh that casts shadows. Meshes that are deformed by a skeleton or blend shapes need one for each instance, which is rebuilt whenever they change.
 		</member>
 		<member name="rendering/lights_and_shadows/stochastic_lighting/samples_per_pixel" type="int" setter="" getter="" default="4">
 			The number of lights whose shadow is calculated for each pixel when [member rendering/lights_and_shadows/stochastic_lighting/enabled] is [code]true[/code]. Higher values reduce noise at the cost of performance.

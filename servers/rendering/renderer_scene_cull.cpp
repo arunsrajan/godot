@@ -3336,6 +3336,82 @@ void RendererSceneCull::_scene_particles_set_view_axis(RID p_particles, const Ve
 	RSG::particles_storage->particles_set_view_axis(p_particles, p_axis, p_up_axis);
 }
 
+void RendererSceneCull::_setup_ray_traced_shadows(const RendererSceneRender::CameraData *p_camera_data, const Ref<RenderSceneBuffers> &p_render_buffers, RID p_environment, uint32_t p_visible_layers, Scenario *p_scenario) {
+	const bool using_volumetric_fog = scene_render->is_environment(p_environment) && scene_render->environment_get_volumetric_fog_enabled(p_environment);
+
+	// Assume that all lights that support it can use ray traced shadows, and find the area that they affect.
+	AABB lights_aabb;
+	uint32_t light_count = 0;
+	for (uint64_t i = 0; i < scene_cull_result.lights.size(); i++) {
+		Instance *light_instance = scene_cull_result.lights[i];
+		InstanceLightData *light = static_cast<InstanceLightData *>(light_instance->base_data);
+		if (!RSG::light_storage->light_instance_can_use_ray_traced_shadow(light->instance, using_volumetric_fog)) {
+			continue;
+		}
+
+		light->ray_traced_shadow_pass = render_pass;
+		if (light_count == 0) {
+			lights_aabb = light_instance->transformed_aabb;
+		} else {
+			lights_aabb.merge_with(light_instance->transformed_aabb);
+		}
+		light_count++;
+	}
+
+	if (light_count == 0) {
+		return;
+	}
+
+	ray_traced_shadow_casters.clear();
+	bool update_mesh_instances = false;
+
+	for (uint64_t i = 0; i < p_scenario->instance_data.size(); i++) {
+		const InstanceData &idata = p_scenario->instance_data[i];
+		if (!((1 << (idata.flags & InstanceData::FLAG_BASE_TYPE_MASK)) & RSE::INSTANCE_GEOMETRY_MASK) || !(idata.layer_mask & p_visible_layers) || !p_scenario->instance_aabbs[i].in_aabb(lights_aabb)) {
+			continue;
+		}
+
+		const Instance *instance = idata.instance;
+		const InstanceGeometryData *geom = static_cast<const InstanceGeometryData *>(instance->base_data);
+		if (!instance->visible || geom->lights.is_empty()) {
+			continue;
+		}
+
+		const uint32_t flags = scene_render->geometry_instance_get_ray_traced_shadow_flags(geom->geometry_instance);
+		if (flags & RendererSceneRender::RAY_TRACED_SHADOW_FLAG_NEEDS_SHADOW_MAP) {
+			// Use a shadow map for all lights that affect this instance.
+			for (const Instance *E : geom->lights) {
+				static_cast<InstanceLightData *>(E->base_data)->ray_traced_shadow_pass = 0;
+			}
+		}
+
+		if ((flags & RendererSceneRender::RAY_TRACED_SHADOW_FLAG_CASTER) && geom->can_cast_shadows) {
+			ray_traced_shadow_casters.push_back(geom->geometry_instance);
+			if (idata.flags & InstanceData::FLAG_USES_MESH_INSTANCE) {
+				// May be outside of the view, in which case it's not updated otherwise.
+				RSG::mesh_storage->mesh_instance_check_for_update(instance->mesh_instance);
+				update_mesh_instances = true;
+			}
+		}
+	}
+
+	bool any_light = false;
+	for (uint64_t i = 0; i < scene_cull_result.lights.size(); i++) {
+		InstanceLightData *light = static_cast<InstanceLightData *>(scene_cull_result.lights[i]->base_data);
+		const bool ray_traced = light->ray_traced_shadow_pass == render_pass;
+		RSG::light_storage->light_instance_set_use_ray_traced_shadow(light->instance, ray_traced);
+		any_light = any_light || ray_traced;
+	}
+
+	if (update_mesh_instances) {
+		RSG::mesh_storage->update_mesh_instances();
+	}
+
+	if (any_light) {
+		scene_render->update_ray_traced_shadow_casters(p_render_buffers, p_camera_data, ray_traced_shadow_casters);
+	}
+}
+
 void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_camera_data, const Ref<RenderSceneBuffers> &p_render_buffers, RID p_environment, RID p_force_camera_attributes, RID p_compositor, uint32_t p_visible_layers, RID p_scenario, RID p_viewport, RID p_shadow_atlas, RID p_reflection_probe, int p_reflection_probe_pass, float p_screen_mesh_lod_threshold, float p_window_output_max_value, bool p_using_shadows, RenderingServerTypes::RenderInfo *r_render_info) {
 	Instance *render_reflection_probe = instance_owner.get_or_null(p_reflection_probe); //if null, not rendering to it
 
@@ -3538,6 +3614,10 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 		}
 
 		// Positional Shadows
+		if (p_reflection_probe.is_null() && scene_render->setup_ray_traced_shadows(p_render_buffers, p_camera_data, p_shadow_atlas)) {
+			_setup_ray_traced_shadows(p_camera_data, p_render_buffers, p_environment, p_visible_layers, scenario);
+		}
+
 		for (uint32_t i = 0; i < (uint32_t)scene_cull_result.lights.size(); i++) {
 			Instance *ins = scene_cull_result.lights[i];
 
@@ -3546,6 +3626,11 @@ void RendererSceneCull::_render_scene(const RendererSceneRender::CameraData *p_c
 			}
 
 			InstanceLightData *light = static_cast<InstanceLightData *>(ins->base_data);
+
+			if (light->ray_traced_shadow_pass == render_pass) {
+				// The shadow map is not needed. If this changes, it's updated if the light is still dirty.
+				continue;
+			}
 
 			if (!RSG::light_storage->light_instance_is_shadow_visible_at_position(light->instance, camera_position)) {
 				continue;

@@ -4327,6 +4327,21 @@ static VkShaderStageFlagBits RD_STAGE_TO_VK_SHADER_STAGE_BITS[RDD::SHADER_STAGE_
 	VK_SHADER_STAGE_INTERSECTION_BIT_KHR,
 };
 
+static bool _spirv_uses_ray_query(const PackedByteArray &p_spirv) {
+	constexpr uint32_t OP_CAPABILITY = 17;
+	constexpr uint32_t CAPABILITY_RAY_QUERY_KHR = 4472;
+
+	// Capabilities are always the first instructions after the header.
+	const uint32_t *words = (const uint32_t *)p_spirv.ptr();
+	const uint32_t word_count = p_spirv.size() / sizeof(uint32_t);
+	for (uint32_t i = 5; i + 1 < word_count && (words[i] & 0xFFFF) == OP_CAPABILITY; i += words[i] >> 16) {
+		if (words[i + 1] == CAPABILITY_RAY_QUERY_KHR) {
+			return true;
+		}
+	}
+	return false;
+}
+
 RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Ref<RenderingShaderContainer> &p_shader_container, const Vector<ImmutableSampler> &p_immutable_samplers) {
 	ShaderReflection shader_refl = p_shader_container->get_shader_reflection();
 	ShaderInfo shader_info;
@@ -4469,7 +4484,8 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 
 		shader_info.original_stage_size.push_back(decoded_spirv.size());
 
-		if (use_respv) {
+		// re-spirv prints an error for shaders that use ray queries, as it can't parse them.
+		if (use_respv && !_spirv_uses_ray_query(decoded_spirv)) {
 			const bool inline_data = store_respv || (RESPV_ONLY_INLINE_SHADERS_WITH_SPEC_CONSTANTS == 0);
 			respv::Shader respv_shader(decoded_spirv.ptr(), decoded_spirv.size(), inline_data);
 			if (respv_shader.empty()) {
@@ -4495,6 +4511,8 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 #endif
 				}
 			}
+		} else if (store_respv) {
+			shader_info.respv_stage_shaders.push_back(respv::Shader());
 		}
 
 #if RECORD_PIPELINE_STATISTICS

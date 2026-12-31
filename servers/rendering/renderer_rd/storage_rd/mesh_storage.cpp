@@ -30,6 +30,8 @@
 
 #include "mesh_storage.h"
 
+#include "core/config/project_settings.h"
+#include "core/os/os.h"
 #include "servers/rendering/renderer_viewport.h"
 #include "servers/rendering/rendering_server.h"
 #include "servers/rendering/rendering_server_types.h"
@@ -161,6 +163,13 @@ MeshStorage::MeshStorage() {
 		}
 	}
 
+	if (GLOBAL_GET("rendering/lights_and_shadows/stochastic_lighting/ray_traced_shadows") && OS::get_singleton()->get_current_rendering_method() == "forward_plus") {
+		use_ray_tracing = RD::get_singleton()->has_feature(RD::SUPPORTS_RAY_QUERY) && RD::get_singleton()->has_feature(RD::SUPPORTS_BUFFER_DEVICE_ADDRESS);
+		if (!use_ray_tracing) {
+			WARN_PRINT("Ray traced shadows are not supported by this device. Shadow maps will be used instead.");
+		}
+	}
+
 	{
 		Vector<String> skeleton_modes;
 		skeleton_modes.push_back("\n#define MODE_2D\n");
@@ -216,6 +225,97 @@ bool MeshStorage::free(RID p_rid) {
 	}
 
 	return false;
+}
+
+/* RAY TRACING */
+
+bool MeshStorage::mesh_surface_supports_ray_tracing(void *p_surface) const {
+	const Mesh::Surface *surface = reinterpret_cast<const Mesh::Surface *>(p_surface);
+	const uint32_t element_count = surface->index_count ? surface->index_count : surface->vertex_count;
+	return use_ray_tracing &&
+			surface->primitive == RSE::PRIMITIVE_TRIANGLES &&
+			surface->vertex_buffer.is_valid() &&
+			element_count > 0 && element_count % 3 == 0 &&
+			// Changes made by compute shaders can't be detected.
+			!(surface->format & (RSE::ARRAY_FLAG_USE_2D_VERTICES | RSE::ARRAY_FLAG_USES_EMPTY_VERTEX_ARRAY | RSE::ARRAY_FLAG_USE_STORAGE_BUFFER));
+}
+
+RID MeshStorage::_surface_create_blas(const Mesh::Surface *p_surface, RID p_vertex_buffer, BitField<RD::AccelerationStructureFlagBits> p_flags) {
+	const bool compressed = p_surface->format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES;
+
+	RD::AccelerationStructureGeometry geometry;
+	geometry.flags = RD::ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT;
+	geometry.vertex_buffer = p_vertex_buffer;
+	geometry.vertex_offset = 0;
+	geometry.vertex_stride = compressed ? sizeof(uint16_t) * 4 : sizeof(float) * 3;
+	geometry.vertex_count = p_surface->vertex_count;
+	geometry.vertex_format = compressed ? RD::DATA_FORMAT_R16G16B16A16_UNORM : RD::DATA_FORMAT_R32G32B32_SFLOAT;
+	geometry.index_buffer = p_surface->index_buffer;
+	geometry.index_offset = 0;
+	geometry.index_count = p_surface->index_count;
+	return RD::get_singleton()->blas_create(Span<RD::AccelerationStructureGeometry>(&geometry, 1), p_flags);
+}
+
+RID MeshStorage::mesh_surface_get_blas(void *p_surface, RID p_mesh_instance, uint32_t p_surface_index, Transform3D &r_transform) {
+	Mesh::Surface *surface = reinterpret_cast<Mesh::Surface *>(p_surface);
+	RID *blas = &surface->blas;
+	bool *blas_dirty = &surface->blas_dirty;
+	RID vertex_buffer = surface->vertex_buffer;
+	BitField<RD::AccelerationStructureFlagBits> flags = RD::ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT;
+
+	r_transform = Transform3D();
+
+	MeshInstance *mi = mesh_instance_owner.get_or_null(p_mesh_instance);
+	if (mi && p_surface_index < mi->surfaces.size() && mi->surfaces[p_surface_index].vertex_buffer[mi->surfaces[p_surface_index].current_buffer].is_valid()) {
+		// Uses a skeleton or blend shapes.
+		MeshInstance::Surface &mi_surface = mi->surfaces[p_surface_index];
+		blas = &mi_surface.blas[mi_surface.current_buffer];
+		blas_dirty = &mi_surface.blas_dirty[mi_surface.current_buffer];
+		vertex_buffer = mi_surface.vertex_buffer[mi_surface.current_buffer];
+		flags = RD::ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT;
+	} else if (surface->format & RSE::ARRAY_FLAG_COMPRESS_ATTRIBUTES) {
+		// Compressed vertices are relative to the AABB. It may be flat, but the transform must be invertible.
+		r_transform.basis.scale(surface->aabb.size.maxf(CMP_EPSILON));
+		r_transform.origin = surface->aabb.position;
+	}
+
+	if (blas->is_null()) {
+		*blas = _surface_create_blas(surface, vertex_buffer, flags);
+		ERR_FAIL_COND_V(blas->is_null(), RID());
+		*blas_dirty = true;
+	}
+
+	if (*blas_dirty) {
+		blas_version++;
+		*blas_dirty = false;
+		ERR_FAIL_COND_V(RD::get_singleton()->blas_build(*blas) != OK, RID());
+	}
+
+	return *blas;
+}
+
+bool MeshStorage::multimesh_can_get_transforms(RID p_multimesh) const {
+	const MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+	ERR_FAIL_NULL_V(multimesh, false);
+	return !multimesh->data_cache.is_empty() && multimesh->xform_format == RSE::MULTIMESH_TRANSFORM_3D && !multimesh->indirect;
+}
+
+void MeshStorage::multimesh_get_transforms(RID p_multimesh, LocalVector<Transform3D> &r_transforms) const {
+	r_transforms.clear();
+	ERR_FAIL_COND(!multimesh_can_get_transforms(p_multimesh));
+	const MultiMesh *multimesh = multimesh_owner.get_or_null(p_multimesh);
+
+	const uint32_t count = multimesh->visible_instances >= 0 ? multimesh->visible_instances : multimesh->instances;
+	const float *data = multimesh->data_cache.ptr() + multimesh->motion_vectors_current_offset * multimesh->stride_cache;
+	r_transforms.resize(count);
+	for (uint32_t i = 0; i < count; i++) {
+		Transform3D &transform = r_transforms[i];
+		for (int row = 0; row < 3; row++) {
+			transform.basis.rows[row] = Vector3(data[row * 4 + 0], data[row * 4 + 1], data[row * 4 + 2]);
+			transform.origin[row] = data[row * 4 + 3];
+		}
+		data += multimesh->stride_cache;
+	}
 }
 
 /* MESH API */
@@ -377,6 +477,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	const bool use_as_storage = (new_surface.skin_data.size() || mesh->blend_shape_count > 0);
 	const bool requested_storage_buffer = (new_surface.format & RSE::ARRAY_FLAG_USE_STORAGE_BUFFER);
 	const BitField<RD::BufferCreationBits> as_storage_flag = (use_as_storage || requested_storage_buffer) ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
+	const BitField<RD::BufferCreationBits> ray_tracing_flags = use_ray_tracing ? RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT | RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT : 0;
 	const BitField<RD::BufferCreationBits> requested_storage_flag = requested_storage_buffer ? RD::BUFFER_CREATION_AS_STORAGE_BIT : 0;
 
 	if (new_surface.vertex_data.size()) {
@@ -391,10 +492,10 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 			Vector<uint8_t> new_vertex_data;
 			new_vertex_data.resize_initialized(new_surface.vertex_data.size() + sizeof(uint16_t) * 2);
 			memcpy(new_vertex_data.ptrw(), new_surface.vertex_data.ptr(), new_surface.vertex_data.size());
-			s->vertex_buffer = RD::get_singleton()->vertex_buffer_create(new_vertex_data.size(), new_vertex_data, as_storage_flag);
+			s->vertex_buffer = RD::get_singleton()->vertex_buffer_create(new_vertex_data.size(), new_vertex_data, as_storage_flag | ray_tracing_flags);
 			s->vertex_buffer_size = new_vertex_data.size();
 		} else {
-			s->vertex_buffer = RD::get_singleton()->vertex_buffer_create(new_surface.vertex_data.size(), new_surface.vertex_data, as_storage_flag);
+			s->vertex_buffer = RD::get_singleton()->vertex_buffer_create(new_surface.vertex_data.size(), new_surface.vertex_data, as_storage_flag | ray_tracing_flags);
 			s->vertex_buffer_size = new_surface.vertex_data.size();
 		}
 	}
@@ -417,7 +518,7 @@ void MeshStorage::mesh_add_surface(RID p_mesh, const RenderingServerTypes::Surfa
 	if (new_surface.index_count) {
 		bool is_index_16 = new_surface.vertex_count <= 65536 && new_surface.vertex_count > 0;
 
-		s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, new_surface.index_data, false, requested_storage_flag);
+		s->index_buffer = RD::get_singleton()->index_buffer_create(new_surface.index_count, is_index_16 ? RD::INDEX_BUFFER_FORMAT_UINT16 : RD::INDEX_BUFFER_FORMAT_UINT32, new_surface.index_data, false, requested_storage_flag | ray_tracing_flags);
 		s->index_buffer_size = new_surface.index_data.size();
 		s->index_count = new_surface.index_count;
 		s->index_array = RD::get_singleton()->index_array_create(s->index_buffer, 0, s->index_count);
@@ -581,6 +682,7 @@ void MeshStorage::mesh_surface_update_vertex_region(RID p_mesh, int p_surface, i
 	const uint8_t *r = p_data.ptr();
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->vertex_buffer, p_offset, data_size, r);
+	mesh->surfaces[p_surface]->blas_dirty = true;
 }
 
 void MeshStorage::mesh_surface_update_attribute_region(RID p_mesh, int p_surface, int p_offset, const Vector<uint8_t> &p_data) {
@@ -620,6 +722,7 @@ void RendererRD::MeshStorage::mesh_surface_update_index_region(RID p_mesh, int p
 	const uint8_t *r = p_data.ptr();
 
 	RD::get_singleton()->buffer_update(mesh->surfaces[p_surface]->index_buffer, p_offset, data_size, r);
+	mesh->surfaces[p_surface]->blas_dirty = true;
 }
 
 RID MeshStorage::mesh_surface_get_vertex_buffer_rd_rid(RID p_mesh, int p_surface) const {
@@ -1091,7 +1194,12 @@ void MeshStorage::_mesh_instance_add_surface(MeshInstance *mi, Mesh *mesh, uint3
 }
 
 void MeshStorage::_mesh_instance_add_surface_buffer(MeshInstance *mi, Mesh *mesh, MeshInstance::Surface *s, uint32_t p_surface, uint32_t p_buffer_index) {
-	s->vertex_buffer[p_buffer_index] = RD::get_singleton()->vertex_buffer_create(mesh->surfaces[p_surface]->vertex_buffer_size, Vector<uint8_t>(), RD::BUFFER_CREATION_AS_STORAGE_BIT);
+	BitField<RD::BufferCreationBits> creation_bits = RD::BUFFER_CREATION_AS_STORAGE_BIT;
+	if (use_ray_tracing) {
+		creation_bits.set_flag(RD::BUFFER_CREATION_DEVICE_ADDRESS_BIT);
+		creation_bits.set_flag(RD::BUFFER_CREATION_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT);
+	}
+	s->vertex_buffer[p_buffer_index] = RD::get_singleton()->vertex_buffer_create(mesh->surfaces[p_surface]->vertex_buffer_size, Vector<uint8_t>(), creation_bits);
 
 	Vector<RD::Uniform> uniforms;
 	{
@@ -1222,6 +1330,7 @@ void MeshStorage::update_mesh_instances() {
 			}
 
 			mi->surfaces[i].last_change = frame;
+			mi->surfaces[i].blas_dirty[mi->surfaces[i].current_buffer] = true;
 
 			RID mi_surface_uniform_set = mi->surfaces[i].uniform_set[mi->surfaces[i].current_buffer];
 			if (mi_surface_uniform_set.is_null()) {

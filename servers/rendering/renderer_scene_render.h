@@ -353,6 +353,19 @@ public:
 	virtual void lightmaps_set_bicubic_filter(bool p_enable) = 0;
 	virtual void material_set_use_debanding(bool p_enable) = 0;
 
+	/* RAY TRACED SHADOWS */
+
+	enum RayTracedShadowFlags {
+		RAY_TRACED_SHADOW_FLAG_NEEDS_SHADOW_MAP = 1 << 0, // Rays can't hit the geometry, or its material can't use ray traced shadows.
+		RAY_TRACED_SHADOW_FLAG_CASTER = 1 << 1, // Has at least one surface that rays can hit.
+	};
+
+	// Must be called before any of the below. Returns whether ray traced shadows can be used instead of shadow maps in the next scene.
+	virtual bool setup_ray_traced_shadows(const Ref<RenderSceneBuffers> &p_render_buffers, const CameraData *p_camera_data, RID p_shadow_atlas) { return false; }
+	virtual uint32_t geometry_instance_get_ray_traced_shadow_flags(RenderGeometryInstance *p_geometry_instance) const { return RAY_TRACED_SHADOW_FLAG_NEEDS_SHADOW_MAP; }
+	// Must be called before rendering the scene, unless no light uses ray traced shadows.
+	virtual void update_ray_traced_shadow_casters(const Ref<RenderSceneBuffers> &p_render_buffers, const CameraData *p_camera_data, const LocalVector<RenderGeometryInstance *> &p_casters) {}
+
 	virtual void update() = 0;
 	virtual ~RendererSceneRender() {}
 };

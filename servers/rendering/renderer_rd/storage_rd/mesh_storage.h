@@ -141,6 +141,9 @@ private:
 
 			RID material;
 
+			RID blas;
+			bool blas_dirty = true;
+
 			uint32_t render_index = 0;
 			uint64_t render_pass = 0;
 
@@ -192,6 +195,9 @@ private:
 			uint32_t previous_buffer = 0;
 			uint64_t last_change = 0;
 
+			RID blas[2];
+			bool blas_dirty[2] = { true, true };
+
 			Mesh::Surface::Version *versions = nullptr; //allocated on demand
 			uint32_t version_count = 0;
 		};
@@ -213,6 +219,11 @@ private:
 	RD::VertexFormatID _mesh_surface_generate_vertex_format(uint64_t p_surface_format, uint64_t p_input_mask, bool p_instanced_surface, bool p_input_motion_vectors, bool p_point_size_emulated, uint32_t &r_position_stride);
 	void _mesh_surface_generate_version_for_input_mask(Mesh::Surface::Version &v, Mesh::Surface *s, uint64_t p_input_mask, bool p_input_motion_vectors, bool p_point_size_emulated, MeshInstance::Surface *mis = nullptr, uint32_t p_current_buffer = 0, uint32_t p_previous_buffer = 0);
 	void _mesh_surface_clear(Mesh *p_mesh, int p_surface);
+
+	// Ray tracing. Acceleration structures are only created for the surfaces that need them.
+	bool use_ray_tracing = false;
+	uint64_t blas_version = 0;
+	RID _surface_create_blas(const Mesh::Surface *p_surface, RID p_vertex_buffer, BitField<RD::AccelerationStructureFlagBits> p_flags);
 
 	void _mesh_instance_clear(MeshInstance *mi);
 	void _mesh_instance_add_surface(MeshInstance *mi, Mesh *mesh, uint32_t p_surface);
@@ -364,6 +375,19 @@ public:
 	bool free(RID p_rid);
 
 	RID get_default_rd_storage_buffer() const { return default_rd_storage_buffer; }
+
+	/* RAY TRACING */
+
+	bool is_using_ray_tracing() const { return use_ray_tracing; }
+	bool mesh_surface_supports_ray_tracing(void *p_surface) const;
+	// Returns the acceleration structure of the surface, which is updated if needed. Can't be called inside of a draw or compute list.
+	// `r_transform` is the transform from the acceleration structure to the mesh.
+	RID mesh_surface_get_blas(void *p_surface, RID p_mesh_instance, uint32_t p_surface_index, Transform3D &r_transform);
+	// Changes every time any acceleration structure is updated.
+	uint64_t get_blas_version() const { return blas_version; }
+	// Only possible if the transforms are also stored in system memory.
+	bool multimesh_can_get_transforms(RID p_multimesh) const;
+	void multimesh_get_transforms(RID p_multimesh, LocalVector<Transform3D> &r_transforms) const;
 
 	/* MESH API */
 

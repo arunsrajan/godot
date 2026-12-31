@@ -31,6 +31,7 @@
 #include "stochastic_lighting.h"
 
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
+#include "servers/rendering/renderer_rd/storage_rd/mesh_storage.h"
 #include "servers/rendering/renderer_rd/uniform_set_cache_rd.h"
 #include "servers/rendering/rendering_server_globals.h"
 
@@ -42,9 +43,18 @@ StochasticLighting::StochasticLighting() {
 		modes.push_back("\n#define MODE_TILES\n"); // SAMPLE_MODE_TILES
 		modes.push_back("\n#define MODE_LIGHTING\n"); // SAMPLE_MODE_LIGHTING
 		modes.push_back("\n#define MODE_LIGHTING\n#define USE_DENOISER\n"); // SAMPLE_MODE_LIGHTING_DENOISER
+		modes.push_back("\n#define MODE_LIGHTING\n#define USE_RAY_TRACED_SHADOWS\n"); // SAMPLE_MODE_LIGHTING_RAY_TRACED
+		modes.push_back("\n#define MODE_LIGHTING\n#define USE_DENOISER\n#define USE_RAY_TRACED_SHADOWS\n"); // SAMPLE_MODE_LIGHTING_DENOISER_RAY_TRACED
 		shader.initialize(modes);
+		if (!MeshStorage::get_singleton()->is_using_ray_tracing()) {
+			shader.set_variant_enabled(SAMPLE_MODE_LIGHTING_RAY_TRACED, false);
+			shader.set_variant_enabled(SAMPLE_MODE_LIGHTING_DENOISER_RAY_TRACED, false);
+		}
 		shader_version = shader.version_create();
 		for (int i = 0; i < SAMPLE_MODE_MAX; i++) {
+			if (!shader.is_variant_enabled(i)) {
+				continue;
+			}
 			pipelines[i].create_compute_pipeline(shader.version_get_shader(shader_version, i));
 		}
 		uniform_buffer = RD::get_singleton()->uniform_buffer_create(sizeof(UBO));
@@ -316,6 +326,13 @@ void StochasticLighting::process(Ref<RenderSceneBuffersRD> p_render_buffers, Ren
 		ubo.flags |= p_settings.screen_space_shadows ? FLAG_SCREEN_SPACE_SHADOWS : 0;
 		ubo.shadow_atlas_pixel_size[0] = 1.0 / MAX(p_settings.shadow_atlas_size.width, 1);
 		ubo.shadow_atlas_pixel_size[1] = 1.0 / MAX(p_settings.shadow_atlas_size.height, 1);
+		const Transform3D &ray_transform = p_settings.view_to_ray_traced_shadow_scene;
+		for (int i = 0; i < 3; i++) {
+			for (int j = 0; j < 3; j++) {
+				ubo.view_to_ray_traced_shadow_scene[i * 4 + j] = ray_transform.basis.rows[i][j];
+			}
+			ubo.view_to_ray_traced_shadow_scene[i * 4 + 3] = ray_transform.origin[i];
+		}
 		RD::get_singleton()->buffer_update(uniform_buffer, 0, sizeof(UBO), &ubo);
 	}
 
@@ -353,7 +370,13 @@ void StochasticLighting::process(Ref<RenderSceneBuffersRD> p_render_buffers, Ren
 	compute_list = RD::get_singleton()->compute_list_begin();
 
 	{
-		const SampleMode mode = use_denoiser ? SAMPLE_MODE_LIGHTING_DENOISER : SAMPLE_MODE_LIGHTING;
+		const bool use_ray_traced_shadows = p_settings.ray_traced_shadow_scene.is_valid();
+		SampleMode mode;
+		if (use_denoiser) {
+			mode = use_ray_traced_shadows ? SAMPLE_MODE_LIGHTING_DENOISER_RAY_TRACED : SAMPLE_MODE_LIGHTING_DENOISER;
+		} else {
+			mode = use_ray_traced_shadows ? SAMPLE_MODE_LIGHTING_RAY_TRACED : SAMPLE_MODE_LIGHTING;
+		}
 		RID shader_rid = shader.version_get_shader(shader_version, mode);
 
 		RD::Uniform u_normal_roughness(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 4, { nearest_sampler, p_settings.normal_roughness });
@@ -364,14 +387,20 @@ void StochasticLighting::process(Ref<RenderSceneBuffersRD> p_render_buffers, Ren
 		RD::Uniform u_diffuse(RD::UNIFORM_TYPE_IMAGE, 9, p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING, LAYER_DIFFUSE, 0));
 		RD::Uniform u_specular(RD::UNIFORM_TYPE_IMAGE, 10, p_render_buffers->get_texture_slice(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING, LAYER_SPECULAR, 0));
 
-		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipelines[mode].get_rid());
+		LocalVector<RD::Uniform> uniforms = { u_params, u_depth, u_omni_lights, u_spot_lights, u_normal_roughness, u_tiles, u_visible_lights, u_shadow_atlas_compare, u_shadow_atlas, u_diffuse, u_specular };
 		if (use_denoiser) {
 			RD::Uniform u_ratio(RD::UNIFORM_TYPE_IMAGE, 11, p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_RATIO));
 			RD::Uniform u_noisy_tiles(RD::UNIFORM_TYPE_IMAGE, 12, p_render_buffers->get_texture(RB_SCOPE_STOCHASTIC_LIGHTING, RB_STOCHASTIC_LIGHTING_NOISY_TILES));
-			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_params, u_depth, u_omni_lights, u_spot_lights, u_normal_roughness, u_tiles, u_visible_lights, u_shadow_atlas_compare, u_shadow_atlas, u_diffuse, u_specular, u_ratio, u_noisy_tiles), 0);
-		} else {
-			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache(shader_rid, 0, u_params, u_depth, u_omni_lights, u_spot_lights, u_normal_roughness, u_tiles, u_visible_lights, u_shadow_atlas_compare, u_shadow_atlas, u_diffuse, u_specular), 0);
+			uniforms.push_back(u_ratio);
+			uniforms.push_back(u_noisy_tiles);
 		}
+		if (use_ray_traced_shadows) {
+			RD::Uniform u_scene(RD::UNIFORM_TYPE_ACCELERATION_STRUCTURE, 13, p_settings.ray_traced_shadow_scene);
+			uniforms.push_back(u_scene);
+		}
+
+		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, pipelines[mode].get_rid());
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set_cache->get_cache_vec(shader_rid, 0, uniforms), 0);
 		RD::get_singleton()->compute_list_dispatch_threads(compute_list, size.width, size.height, 1);
 	}
 

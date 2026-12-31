@@ -112,6 +112,9 @@ public:
 		return true;
 	}
 	virtual bool light_instance_is_shadow_visible_at_position(RID p_light, const Vector3 &p_position) const = 0;
+	// Ray traced shadows are only used by some renderers. Others always use shadow maps.
+	virtual bool light_instance_can_use_ray_traced_shadow(RID p_light_instance, bool p_using_volumetric_fog) const { return false; }
+	virtual void light_instance_set_use_ray_traced_shadow(RID p_light_instance, bool p_enable) {}
 
 	/* PROBE API */
 

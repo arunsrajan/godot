@@ -119,6 +119,10 @@ public:
 		bool filter_shadows = true;
 		bool screen_space_shadows = false;
 
+		// Must be set if any light uses ray traced shadows.
+		RID ray_traced_shadow_scene;
+		Transform3D view_to_ray_traced_shadow_scene;
+
 		uint32_t sample_count = 1;
 		uint32_t frame = 0;
 		bool debug_samples = false;
@@ -163,12 +167,16 @@ private:
 
 		float shadow_atlas_pixel_size[2];
 		uint32_t pad[2];
+
+		float view_to_ray_traced_shadow_scene[12]; // Rows of the matrix.
 	};
 
 	enum SampleMode {
 		SAMPLE_MODE_TILES,
 		SAMPLE_MODE_LIGHTING,
 		SAMPLE_MODE_LIGHTING_DENOISER,
+		SAMPLE_MODE_LIGHTING_RAY_TRACED,
+		SAMPLE_MODE_LIGHTING_DENOISER_RAY_TRACED,
 		SAMPLE_MODE_MAX,
 	};
 

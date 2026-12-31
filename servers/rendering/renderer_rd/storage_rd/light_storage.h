@@ -128,6 +128,8 @@ private:
 
 		HashSet<RID> shadow_atlases; //shadow atlases where this light is registered
 
+		uint64_t ray_traced_shadow_scene_pass = 0; // Last scene pass in which the shadow is ray traced.
+
 		ForwardID forward_id = -1;
 
 		LightInstance() {}
@@ -156,7 +158,7 @@ private:
 		float shadow_opacity;
 
 		float stochastic_lighting_id;
-		float pad;
+		float ray_traced_shadow;
 		float atlas_rect[4]; // in omni, used for atlas uv, in spot, used for projector uv
 		float shadow_matrix[16];
 		float shadow_bias;
@@ -190,6 +192,7 @@ private:
 	uint32_t area_light_count = 0;
 	uint32_t stochastic_omni_light_count = 0;
 	uint32_t stochastic_spot_light_count = 0;
+	uint32_t ray_traced_shadow_count = 0;
 	LightData *omni_lights = nullptr;
 	LightData *spot_lights = nullptr;
 	LightData *area_lights = nullptr;
@@ -647,6 +650,9 @@ public:
 	virtual void light_instance_set_shadow_transform(RID p_light_instance, const Projection &p_projection, const Transform3D &p_transform, float p_far, float p_split, int p_pass, float p_shadow_texel_size, float p_bias_scale = 1.0, float p_range_begin = 0, const Vector2 &p_uv_scale = Vector2()) override;
 	virtual void light_instance_mark_visible(RID p_light_instance) override;
 
+	virtual bool light_instance_can_use_ray_traced_shadow(RID p_light_instance, bool p_using_volumetric_fog) const override;
+	virtual void light_instance_set_use_ray_traced_shadow(RID p_light_instance, bool p_enable) override;
+
 	virtual bool light_instance_is_shadow_visible_at_position(RID p_light_instance, const Vector3 &p_position) const override {
 		const LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
 		ERR_FAIL_NULL_V(light_instance, false);
@@ -874,6 +880,7 @@ public:
 	uint32_t get_first_stochastic_omni_light() const { return omni_light_count - stochastic_omni_light_count; }
 	uint32_t get_first_stochastic_spot_light() const { return spot_light_count - stochastic_spot_light_count; }
 	uint32_t get_stochastic_light_count() const { return stochastic_omni_light_count + stochastic_spot_light_count; }
+	uint32_t get_ray_traced_shadow_count() const { return ray_traced_shadow_count; }
 
 	/* REFLECTION PROBE */
 

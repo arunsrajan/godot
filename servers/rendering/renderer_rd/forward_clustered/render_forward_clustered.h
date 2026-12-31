@@ -35,6 +35,7 @@
 #include "servers/rendering/renderer_rd/cluster_builder_rd.h"
 #include "servers/rendering/renderer_rd/effects/fsr2.h"
 #include "servers/rendering/renderer_rd/effects/motion_vectors_store.h"
+#include "servers/rendering/renderer_rd/effects/ray_traced_shadow_scene.h"
 #include "servers/rendering/renderer_rd/effects/ss_effects.h"
 #include "servers/rendering/renderer_rd/effects/stochastic_lighting.h"
 #include "servers/rendering/renderer_rd/effects/taa.h"
@@ -118,6 +119,7 @@ public:
 		} ss_effects_data;
 
 		RendererRD::StochasticLighting::RenderBuffers stochastic_lighting_data;
+		RendererRD::RayTracedShadowScene ray_traced_shadow_scene;
 
 		enum DepthFrameBufferType {
 			DEPTH_FB,
@@ -803,6 +805,7 @@ private:
 	void _process_sscs(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection *p_projections, const Transform3D &p_transform, const LocalVector<int> &p_contact_shadows, const RenderShadowData *p_render_shadows, float p_taa_frame_count);
 	void _copy_framebuffer_to_ss_effects(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_ssil, bool p_use_ssr);
 	void _pre_opaque_render(RenderDataRD *p_render_data, bool p_use_ssao, bool p_use_ssil, bool p_use_ssr, bool p_use_sscs, bool p_use_gi, bool p_use_stochastic_lighting, const RID *p_normal_roughness_slices, const RID *p_voxel_gi_buffer_slices);
+	bool _can_use_stochastic_lighting(uint32_t p_view_count, RSE::ViewportMSAA p_msaa) const;
 	void _process_stochastic_lighting(const RenderDataRD *p_render_data, RID p_normal_roughness);
 	void _process_sss(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection &p_camera);
 
@@ -858,6 +861,12 @@ public:
 
 	virtual RenderGeometryInstance *geometry_instance_create(RID p_base) override;
 	virtual void geometry_instance_free(RenderGeometryInstance *p_geometry_instance) override;
+
+	/* RAY TRACED SHADOWS */
+
+	virtual bool setup_ray_traced_shadows(const Ref<RenderSceneBuffers> &p_render_buffers, const CameraData *p_camera_data, RID p_shadow_atlas) override;
+	virtual uint32_t geometry_instance_get_ray_traced_shadow_flags(RenderGeometryInstance *p_geometry_instance) const override;
+	virtual void update_ray_traced_shadow_casters(const Ref<RenderSceneBuffers> &p_render_buffers, const CameraData *p_camera_data, const LocalVector<RenderGeometryInstance *> &p_casters) override;
 
 	virtual uint32_t geometry_instance_get_pair_mask() override;
 

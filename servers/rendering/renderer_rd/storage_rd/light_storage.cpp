@@ -740,6 +740,25 @@ bool LightStorage::_light_can_use_stochastic_lighting(const Light *p_light) {
 			p_light->bake_mode != RSE::LIGHT_BAKE_STATIC;
 }
 
+bool LightStorage::light_instance_can_use_ray_traced_shadow(RID p_light_instance, bool p_using_volumetric_fog) const {
+	const LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
+	ERR_FAIL_NULL_V(light_instance, false);
+	const Light *light = light_owner.get_or_null(light_instance->light);
+	ERR_FAIL_NULL_V(light, false);
+
+	// Everything else that needs the shadow of the light can only use a shadow map.
+	return light->shadow &&
+			_light_can_use_stochastic_lighting(light) &&
+			light->shadow_caster_mask == 0xFFFFFFFF &&
+			!(p_using_volumetric_fog && light->param[RSE::LIGHT_PARAM_VOLUMETRIC_FOG_ENERGY] > 0.001);
+}
+
+void LightStorage::light_instance_set_use_ray_traced_shadow(RID p_light_instance, bool p_enable) {
+	LightInstance *light_instance = light_instance_owner.get_or_null(p_light_instance);
+	ERR_FAIL_NULL(light_instance);
+	light_instance->ray_traced_shadow_scene_pass = p_enable ? RendererSceneRenderRD::get_singleton()->get_scene_pass() : 0;
+}
+
 bool LightStorage::has_stochastic_lights(const PagedArray<RID> &p_lights) const {
 	for (uint64_t i = 0; i < p_lights.size(); i++) {
 		const LightInstance *light_instance = light_instance_owner.get_or_null(p_lights[i]);
@@ -767,6 +786,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 	spot_light_count = 0;
 	area_light_count = 0;
 	stochastic_omni_light_count = 0;
+	ray_traced_shadow_count = 0;
 	stochastic_spot_light_count = 0;
 	uint32_t directional_contact_shadows_count = 0;
 
@@ -1159,6 +1179,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 		light_data.mask = light->cull_mask;
 		// Must stay the same between frames, unlike the index. It doesn't have to be unique.
 		light_data.stochastic_lighting_id = light_instance->self.get_local_index() % 64;
+		light_data.ray_traced_shadow = 0.0;
 
 		light_data.atlas_rect[0] = 0;
 		light_data.atlas_rect[1] = 0;
@@ -1199,10 +1220,15 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			light_data.cos_spot_angle = MIN(Math::floor(Math::log2(MAX(MIN(texture_size.x, texture_size.y), 1.0f))), texture_storage->area_light_atlas_get_mipmaps()) - 1.0f; // max mipmaps
 		}
 
+		const bool ray_traced_shadow =
+				p_use_stochastic_lighting &&
+				light_instance->ray_traced_shadow_scene_pass == RendererSceneRenderRD::get_singleton()->get_scene_pass() &&
+				_light_can_use_stochastic_lighting(light);
+
 		const bool needs_shadow =
 				p_using_shadows &&
 				owns_shadow_atlas(p_shadow_atlas) &&
-				shadow_atlas_owns_light_instance(p_shadow_atlas, light_instance->self) &&
+				(ray_traced_shadow || shadow_atlas_owns_light_instance(p_shadow_atlas, light_instance->self)) &&
 				light->shadow;
 
 		bool in_shadow_range = true;
@@ -1213,7 +1239,7 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 			}
 		}
 
-		const bool has_shadow = needs_shadow && in_shadow_range;
+		const bool has_shadow = needs_shadow && in_shadow_range && !ray_traced_shadow;
 		const bool has_projector = projector.is_valid();
 
 		Projection cm;
@@ -1303,6 +1329,11 @@ void LightStorage::update_light_buffers(RenderDataRD *p_render_data, const Paged
 				}
 				light_data.shadow_bias *= MAX(light_data.soft_shadow_scale, 1.0f);
 			}
+		} else if (needs_shadow && in_shadow_range) {
+			light_data.shadow_opacity = light->param[RSE::LIGHT_PARAM_SHADOW_OPACITY] * shadow_opacity_fade;
+			light_data.ray_traced_shadow = light->reverse_cull ? 2.0 : 1.0;
+			light_data.soft_shadow_size = size * light->param[RSE::LIGHT_PARAM_SHADOW_BLUR];
+			ray_traced_shadow_count++;
 		} else {
 			light_data.shadow_opacity = 0.0;
 		}

@@ -21,7 +21,7 @@ struct LightData { //this structure needs to be as packed as possible
 	float specular_amount;
 	float shadow_opacity;
 	float stochastic_lighting_id;
-	float pad;
+	float ray_traced_shadow; // 0.0: Uses a shadow map. 1.0: Ray traced. 2.0: Ray traced, with reversed face culling.
 
 	vec4 atlas_rect; // rect in the shadow atlas
 	mat4 shadow_matrix;

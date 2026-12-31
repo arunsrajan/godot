@@ -1577,6 +1577,21 @@ void RenderForwardClustered::_process_sscs(Ref<RenderSceneBuffersRD> p_render_bu
 	}
 }
 
+bool RenderForwardClustered::_can_use_stochastic_lighting(uint32_t p_view_count, RSE::ViewportMSAA p_msaa) const {
+	if (!GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lighting/enabled") || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_UNSHADED || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW) {
+		return false;
+	}
+	if (p_view_count > 1) {
+		WARN_PRINT_ONCE("Stochastic lighting is not supported when using multiview rendering. All lights will be shaded individually.");
+		return false;
+	}
+	if (p_msaa != RSE::VIEWPORT_MSAA_DISABLED) {
+		WARN_PRINT_ONCE("Stochastic lighting is not supported in viewports that use MSAA. All lights will be shaded individually.");
+		return false;
+	}
+	return true;
+}
+
 void RenderForwardClustered::_process_stochastic_lighting(const RenderDataRD *p_render_data, RID p_normal_roughness) {
 	ERR_FAIL_NULL(stochastic_lighting);
 	ERR_FAIL_NULL(current_cluster_builder);
@@ -1624,6 +1639,12 @@ void RenderForwardClustered::_process_stochastic_lighting(const RenderDataRD *p_
 	}
 	settings.shadow_sampler = shadow_sampler;
 	settings.filter_shadows = soft_shadow_samples_get() > 0;
+	if (light_storage->get_ray_traced_shadow_count() > 0) {
+		const RendererRD::RayTracedShadowScene &ray_traced_shadow_scene = rb_data->ray_traced_shadow_scene;
+		settings.ray_traced_shadow_scene = ray_traced_shadow_scene.get_acceleration_structure();
+		settings.view_to_ray_traced_shadow_scene = p_render_data->scene_data->cam_transform;
+		settings.view_to_ray_traced_shadow_scene.origin -= ray_traced_shadow_scene.get_origin();
+	}
 	settings.screen_space_shadows = GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lighting/screen_space_shadows");
 	settings.sample_count = GLOBAL_GET_CACHED(uint32_t, "rendering/lights_and_shadows/stochastic_lighting/samples_per_pixel");
 	settings.frame = RSG::rasterizer->get_frame_number();
@@ -2045,15 +2066,7 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 			}
 		}
 
-		if (GLOBAL_GET_CACHED(bool, "rendering/lights_and_shadows/stochastic_lighting/enabled") && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_UNSHADED && get_debug_draw_mode() != RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW) {
-			if (p_render_data->scene_data->view_count > 1) {
-				WARN_PRINT_ONCE("Stochastic lighting is not supported when using multiview rendering. All lights will be shaded individually.");
-			} else if (rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED) {
-				WARN_PRINT_ONCE("Stochastic lighting is not supported in viewports that use MSAA. All lights will be shaded individually.");
-			} else {
-				using_stochastic_lighting = light_storage->has_stochastic_lights(*p_render_data->lights);
-			}
-		}
+		using_stochastic_lighting = _can_use_stochastic_lighting(p_render_data->scene_data->view_count, rb->get_msaa_3d()) && light_storage->has_stochastic_lights(*p_render_data->lights);
 
 		if (p_render_data->scene_data->view_count > 1) {
 			color_pass_flags |= COLOR_PASS_FLAG_MULTIVIEW;
@@ -5075,6 +5088,101 @@ void RenderForwardClustered::_mesh_generate_all_pipelines_for_surface_cache(Geom
 	surface.uses_depth = (p_surface_cache->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE | GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW)) != 0;
 	surface.can_use_lightmap = p_surface_cache->owner->lightmap_instance.is_valid() || p_surface_cache->owner->lightmap_sh;
 	_mesh_compile_pipelines_for_surface(surface, p_global, RSE::PIPELINE_SOURCE_SURFACE);
+}
+
+bool RenderForwardClustered::setup_ray_traced_shadows(const Ref<RenderSceneBuffers> &p_render_buffers, const CameraData *p_camera_data, RID p_shadow_atlas) {
+	if (!RendererRD::MeshStorage::get_singleton()->is_using_ray_tracing()) {
+		return false;
+	}
+
+	RendererRD::LightStorage *light_storage = RendererRD::LightStorage::get_singleton();
+	Ref<RenderSceneBuffersRD> rb = p_render_buffers;
+	// A shadow atlas without a size disables positional shadows.
+	if (rb.is_null() || !light_storage->owns_shadow_atlas(p_shadow_atlas) || light_storage->shadow_atlas_get_size(p_shadow_atlas) == 0 ||
+			!_can_use_stochastic_lighting(p_camera_data->view_count, rb->get_msaa_3d())) {
+		return false;
+	}
+
+	_update_dirty_geometry_instances();
+	return true;
+}
+
+uint32_t RenderForwardClustered::geometry_instance_get_ray_traced_shadow_flags(RenderGeometryInstance *p_geometry_instance) const {
+	const GeometryInstanceForwardClustered *ginstance = static_cast<GeometryInstanceForwardClustered *>(p_geometry_instance);
+	const RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+
+	bool can_trace = ginstance->data->base_type == RSE::INSTANCE_MESH;
+	if (ginstance->data->base_type == RSE::INSTANCE_MULTIMESH) {
+		can_trace = mesh_storage->multimesh_can_get_transforms(ginstance->data->base);
+	}
+
+	// These are rendered in the transparent pass while fading.
+	const bool is_faded = ginstance->force_alpha * ginstance->parent_fade_alpha < FADE_ALPHA_PASS_THRESHOLD || ginstance->fade_near || ginstance->fade_far;
+
+	uint32_t flags = 0;
+	for (const GeometryInstanceSurfaceDataCache *surf = ginstance->surface_caches; surf; surf = surf->next) {
+		if (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW) {
+			if (can_trace && surf->shader->supports_ray_tracing() && mesh_storage->mesh_surface_supports_ray_tracing(surf->surface)) {
+				flags |= RAY_TRACED_SHADOW_FLAG_CASTER;
+			} else {
+				flags |= RAY_TRACED_SHADOW_FLAG_NEEDS_SHADOW_MAP;
+			}
+		}
+		if (!surf->shader->unshaded && (is_faded || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA) || !surf->shader->supports_stochastic_lighting)) {
+			flags |= RAY_TRACED_SHADOW_FLAG_NEEDS_SHADOW_MAP;
+		}
+	}
+	return flags;
+}
+
+void RenderForwardClustered::update_ray_traced_shadow_casters(const Ref<RenderSceneBuffers> &p_render_buffers, const CameraData *p_camera_data, const LocalVector<RenderGeometryInstance *> &p_casters) {
+	Ref<RenderSceneBuffersRD> rb = p_render_buffers;
+	ERR_FAIL_COND(rb.is_null());
+	Ref<RenderBufferDataForwardClustered> rb_data;
+	if (rb->has_custom_data(RB_SCOPE_FORWARD_CLUSTERED)) {
+		rb_data = rb->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
+	}
+	ERR_FAIL_COND(rb_data.is_null());
+
+	RENDER_TIMESTAMP("Update Ray Traced Shadow Casters");
+	RD::get_singleton()->draw_command_begin_label("Update Ray Traced Shadow Casters");
+
+	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
+	RendererRD::RayTracedShadowScene &scene = rb_data->ray_traced_shadow_scene;
+	LocalVector<Transform3D> multimesh_transforms;
+
+	scene.begin(p_camera_data->main_transform.origin);
+	for (RenderGeometryInstance *geometry_instance : p_casters) {
+		const GeometryInstanceForwardClustered *ginstance = static_cast<GeometryInstanceForwardClustered *>(geometry_instance);
+		const bool is_multimesh = ginstance->data->base_type == RSE::INSTANCE_MULTIMESH;
+		if (is_multimesh) {
+			mesh_storage->multimesh_get_transforms(ginstance->data->base, multimesh_transforms);
+		}
+
+		for (const GeometryInstanceSurfaceDataCache *surf = ginstance->surface_caches; surf; surf = surf->next) {
+			if (!(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW) || !surf->shader->supports_ray_tracing() || !mesh_storage->mesh_surface_supports_ray_tracing(surf->surface)) {
+				continue;
+			}
+
+			Transform3D blas_transform;
+			RID blas = mesh_storage->mesh_surface_get_blas(surf->surface, ginstance->mesh_instance, surf->surface_index, blas_transform);
+			if (blas.is_null()) {
+				continue;
+			}
+
+			const RSE::CullMode cull_mode = ginstance->data->cast_double_sided_shadows ? RSE::CULL_MODE_DISABLED : surf->shader->cull_mode;
+			if (is_multimesh) {
+				for (const Transform3D &transform : multimesh_transforms) {
+					scene.add_caster(blas, ginstance->transform * transform * blas_transform, cull_mode);
+				}
+			} else {
+				scene.add_caster(blas, ginstance->transform * blas_transform, cull_mode);
+			}
+		}
+	}
+	scene.end(mesh_storage->get_blas_version());
+
+	RD::get_singleton()->draw_command_end_label();
 }
 
 void RenderForwardClustered::_update_dirty_geometry_instances() {
