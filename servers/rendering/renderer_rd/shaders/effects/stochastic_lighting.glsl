@@ -89,7 +89,7 @@ layout(set = 0, binding = 0, std140) uniform Params {
 	uint pad0;
 	uint pad1;
 
-	vec4 view_to_ray_traced_shadow_scene[3]; // Rows of the matrix.
+	mat3x4 view_to_ray_traced_shadow_scene; // Transposed.
 }
 params;
 
@@ -140,6 +140,7 @@ layout(set = 0, binding = 14) uniform sampler2D projector_atlas;
 
 #ifdef USE_RAY_TRACED_SHADOWS
 layout(set = 0, binding = 13) uniform accelerationStructureEXT ray_traced_shadow_scene;
+#include "../ray_traced_shadow_inc.glsl"
 #endif
 
 #endif // MODE_LIGHTING
@@ -761,9 +762,6 @@ float get_spot_shadow(LightData light, Surface surface, vec2 random) {
 }
 
 #ifdef USE_RAY_TRACED_SHADOWS
-// This does the same as the functions in `ray_traced_shadow_inc.glsl`. However, some NVIDIA drivers compile this shader incorrectly when
-// using them together with the denoiser, and no ray hits anything. Test any change to this shader on such a GPU, with and without the
-// denoiser and projectors. Start the project at least twice, as this may only happen once the driver has cached the shader.
 float get_ray_traced_shadow(LightData light, Surface surface, vec2 random) {
 	// Avoid self-shadowing. The error of the position, and of meshes that are rasterized with a lower level of detail, is relative to the size of a pixel.
 	float depth = bool(params.flags & FLAG_ORTHOGONAL) ? 1.0 : -surface.position.z;
@@ -773,36 +771,13 @@ float get_ray_traced_shadow(LightData light, Surface surface, vec2 random) {
 	vec3 ray = light.position - origin;
 	float ray_length = max(length(ray), 1e-6);
 	if (light.soft_shadow_size > 0.0) {
-		// Choose a random point on the light, as seen from the surface.
-		vec3 direction = ray / ray_length;
-		vec3 v0 = abs(direction.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
-		vec3 tangent = normalize(cross(v0, direction));
-		vec3 bitangent = cross(tangent, direction);
-		vec2 disk = get_random_disk_sample(random) * light.soft_shadow_size;
-		ray += tangent * disk.x + bitangent * disk.y;
+		// Choose a random point on the light.
+		ray += get_shadow_ray_disk(ray / ray_length) * get_random_disk_sample(random) * light.soft_shadow_size;
 	}
 
-	// Same distance as shadow maps, so that shadows are not affected by geometry around the light.
-	float end = 1.0 - min(0.005 / (light.inv_radius * ray_length), 0.5);
-
-	origin = vec3(
-			dot(params.view_to_ray_traced_shadow_scene[0], vec4(origin, 1.0)),
-			dot(params.view_to_ray_traced_shadow_scene[1], vec4(origin, 1.0)),
-			dot(params.view_to_ray_traced_shadow_scene[2], vec4(origin, 1.0)));
-	ray = vec3(
-			dot(params.view_to_ray_traced_shadow_scene[0].xyz, ray),
-			dot(params.view_to_ray_traced_shadow_scene[1].xyz, ray),
-			dot(params.view_to_ray_traced_shadow_scene[2].xyz, ray));
-
-	// Only hit faces that are visible from the light. As rays go towards the light, these are hit from behind. However, front faces
-	// are counter-clockwise for rays, while they are clockwise when rasterizing, so they are considered to be front faces here.
-	uint flags = gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT;
-	flags |= light.ray_traced_shadow > 1.5 ? gl_RayFlagsCullFrontFacingTrianglesEXT : gl_RayFlagsCullBackFacingTrianglesEXT;
-
-	rayQueryEXT query;
-	rayQueryInitializeEXT(query, ray_traced_shadow_scene, flags, 0xFF, origin, 0.0, ray, end);
-	rayQueryProceedEXT(query);
-	return rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+	origin = vec4(origin, 1.0) * params.view_to_ray_traced_shadow_scene;
+	ray = vec4(ray, 0.0) * params.view_to_ray_traced_shadow_scene;
+	return trace_shadow_ray(origin, ray, get_shadow_ray_end(ray_length, light.inv_radius), light.ray_traced_shadow > 1.5) ? 0.0 : 1.0;
 }
 #endif
 
@@ -870,7 +845,6 @@ void shade_pixel(ivec2 pixel, ivec2 tile) {
 	surface.normal = normalize(normal_roughness.xyz * 2.0 - 1.0);
 	surface.view = -normalize(surface.position);
 #ifdef USE_PROJECTORS
-	// Don't move this to where it's used. Some NVIDIA drivers then compile the shader incorrectly, see `get_ray_traced_shadow()`.
 	position_ddx = get_position_derivative(pixel, ivec2(1, 0), surface.position);
 	position_ddy = get_position_derivative(pixel, ivec2(0, 1), surface.position);
 #endif

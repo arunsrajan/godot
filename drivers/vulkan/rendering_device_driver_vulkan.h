@@ -195,6 +195,8 @@ class RenderingDeviceDriverVulkan : public RenderingDeviceDriver {
 	PipelineStatistics pipeline_statistics;
 	DriverWorkarounds driver_workarounds;
 	BinaryMutex *powervr_rogue_shader_crash_workaround_mutex = nullptr;
+	bool create_ray_query_pipelines_serially = false;
+	static BinaryMutex ray_query_pipeline_mutex; // Shared by all devices, as they use the same shader compiler.
 
 	void _register_requested_device_extension(const CharString &p_extension_name, bool p_required);
 	Error _initialize_device_extensions();
@@ -493,6 +495,7 @@ private:
 		TightLocalVector<respv::Shader> respv_stage_shaders;
 		TightLocalVector<Vector<uint8_t>> spirv_stage_bytes;
 		TightLocalVector<uint64_t> original_stage_size;
+		bool uses_ray_query = false;
 		VkPipelineLayout vk_pipeline_layout = VK_NULL_HANDLE;
 	};
 

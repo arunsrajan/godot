@@ -88,6 +88,18 @@
 		powervr_rogue_shader_crash_workaround_mutex->unlock(); \
 	}
 
+#define RAY_QUERY_PIPELINE_WORKAROUND_MUTEX_LOCK(m_shader_info) \
+	if (create_ray_query_pipelines_serially && (m_shader_info)->uses_ray_query) { \
+		ray_query_pipeline_mutex.lock(); \
+	}
+
+#define RAY_QUERY_PIPELINE_WORKAROUND_MUTEX_UNLOCK(m_shader_info) \
+	if (create_ray_query_pipelines_serially && (m_shader_info)->uses_ray_query) { \
+		ray_query_pipeline_mutex.unlock(); \
+	}
+
+BinaryMutex RenderingDeviceDriverVulkan::ray_query_pipeline_mutex;
+
 /*****************/
 /**** GENERIC ****/
 /*****************/
@@ -758,6 +770,10 @@ void RenderingDeviceDriverVulkan::_check_driver_workarounds(const VkPhysicalDevi
 
 	// Workaround for a bug in NVIDIA drivers where submitting a render pass with no bound pipeline and an attachment using the "Don't Care" store operation causes a crash.
 	driver_workarounds.avoid_store_op_dont_care_in_draw_list_with_no_bound_pipeline = (p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_NVIDIA);
+
+	// Workaround for a bug in NVIDIA drivers where creating pipelines that use ray queries concurrently can result in shaders whose rays never hit anything.
+	// These are also stored in the cache of the driver, so they stay broken until the shader changes.
+	create_ray_query_pipelines_serially = p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_NVIDIA;
 
 	// Workaround for shader compilers ("libufwriter.so") in PowerVR Rogue GPUs (and some B-Series BXM-8-256) where creating shader modules or pipelines concurrently causes a crash.
 	if (p_device_properties.vendorID == RenderingContextDriver::Vendor::VENDOR_IMGTEC && (strstr(p_device_properties.deviceName, "Rogue") != nullptr || strstr(p_device_properties.deviceName, "BXM-8-256") != nullptr)) {
@@ -4484,8 +4500,11 @@ RDD::ShaderID RenderingDeviceDriverVulkan::shader_create_from_container(const Re
 
 		shader_info.original_stage_size.push_back(decoded_spirv.size());
 
+		const bool stage_uses_ray_query = _spirv_uses_ray_query(decoded_spirv);
+		shader_info.uses_ray_query = shader_info.uses_ray_query || stage_uses_ray_query;
+
 		// re-spirv prints an error for shaders that use ray queries, as it can't parse them.
-		if (use_respv && !_spirv_uses_ray_query(decoded_spirv)) {
+		if (use_respv && !stage_uses_ray_query) {
 			const bool inline_data = store_respv || (RESPV_ONLY_INLINE_SHADERS_WITH_SPEC_CONSTANTS == 0);
 			respv::Shader respv_shader(decoded_spirv.ptr(), decoded_spirv.size(), inline_data);
 			if (respv_shader.empty()) {
@@ -6344,7 +6363,9 @@ RDD::PipelineID RenderingDeviceDriverVulkan::render_pipeline_create(
 	VkPipeline vk_pipeline = VK_NULL_HANDLE;
 
 	POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_LOCK
+	RAY_QUERY_PIPELINE_WORKAROUND_MUTEX_LOCK(shader_info)
 	VkResult err = vkCreateGraphicsPipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+	RAY_QUERY_PIPELINE_WORKAROUND_MUTEX_UNLOCK(shader_info)
 	POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK
 
 	// Don't print error for VK_ERROR_UNKNOWN on Adreno 660.
@@ -6863,7 +6884,9 @@ RDD::PipelineID RenderingDeviceDriverVulkan::compute_pipeline_create(ShaderID p_
 	VkPipeline vk_pipeline = VK_NULL_HANDLE;
 
 	POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_LOCK
+	RAY_QUERY_PIPELINE_WORKAROUND_MUTEX_LOCK(shader_info)
 	VkResult err = vkCreateComputePipelines(vk_device, pipelines_cache.vk_cache, 1, &pipeline_create_info, VKC::get_allocation_callbacks(VK_OBJECT_TYPE_PIPELINE), &vk_pipeline);
+	RAY_QUERY_PIPELINE_WORKAROUND_MUTEX_UNLOCK(shader_info)
 	POWERVR_ROGUE_SHADER_CRASH_WORKAROUND_MUTEX_UNLOCK
 
 	ERR_FAIL_COND_V_MSG(err, PipelineID(), vformat("Couldn't create Vulkan compute pipelines (VkResult error %d).", err));
